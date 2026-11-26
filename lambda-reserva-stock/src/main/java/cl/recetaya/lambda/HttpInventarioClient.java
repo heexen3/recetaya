@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -15,7 +16,8 @@ import java.util.Map;
  * <ol>
  *   <li>Inicia sesión en {@code POST /api/auth/login} con un usuario de servicio y guarda el JWT
  *       (se reutiliza entre invocaciones mientras el contenedor de Lambda siga "caliente").</li>
- *   <li>Llama a {@code PUT /api/stock/reservar} con {@code Authorization: Bearer <jwt>}.</li>
+ *   <li>Llama a {@code POST /api/reservas} (reservar) o {@code POST /api/reservas/receta/{id}/liberar}
+ *       con {@code Authorization: Bearer <jwt>}.</li>
  *   <li>Si recibe 401 (token expirado) vuelve a iniciar sesión una vez.</li>
  * </ol>
  * Variables de entorno: API_BASE_URL, LAMBDA_USER, LAMBDA_PASSWORD.
@@ -54,31 +56,51 @@ public class HttpInventarioClient implements InventarioClient {
     }
 
     @Override
-    public void reservar(long medicamentoId, long sucursalId, int cantidad) {
-        String body = json(Map.of("medicamentoId", medicamentoId, "sucursalId", sucursalId, "cantidad", cantidad));
-        HttpResponse<String> resp = putReserva(body);
-        if (resp.statusCode() == 401) {
-            token = null; // token vencido: reintenta con uno nuevo
-            resp = putReserva(body);
-        }
-        int status = resp.statusCode();
-        if (status >= 200 && status < 300) {
-            return;
-        }
-        if (status == 404 || status == 409) {
-            throw new ReservaRechazadaException("ms-inventario rechazó la reserva (" + status + "): " + resp.body());
-        }
-        throw new IllegalStateException("Error " + status + " al reservar stock: " + resp.body());
+    public String reservar(long recetaId, long sucursalId, List<EventoReceta.Detalle> detalles) {
+        List<Map<String, Object>> lineas = detalles.stream()
+                .map(d -> Map.<String, Object>of("medicamentoId", d.medicamentoId(), "cantidad", d.cantidad()))
+                .toList();
+        String body = json(Map.of("recetaId", recetaId, "sucursalId", sucursalId, "detalles", lineas));
+        return operacion(post("/api/reservas", body), "reservar");
     }
 
-    private HttpResponse<String> putReserva(String body) {
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + "/api/stock/reservar"))
+    @Override
+    public String liberar(long recetaId) {
+        return operacion(post("/api/reservas/receta/" + recetaId + "/liberar", "{}"), "liberar");
+    }
+
+    /** POST autenticado; si el token venció (401) inicia sesión de nuevo y reintenta una vez. */
+    private HttpResponse<String> post(String path, String body) {
+        HttpResponse<String> resp = enviar(peticion(path, body));
+        if (resp.statusCode() == 401) {
+            token = null;
+            resp = enviar(peticion(path, body));
+        }
+        return resp;
+    }
+
+    private HttpRequest peticion(String path, String body) {
+        return HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + obtenerToken())
-                .PUT(HttpRequest.BodyPublishers.ofString(body))
+                .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
-        return enviar(req);
+    }
+
+    private static String operacion(HttpResponse<String> resp, String accion) {
+        int status = resp.statusCode();
+        if (status >= 200 && status < 300) {
+            try {
+                return MAPPER.readTree(resp.body()).path("operacion").asText("OK");
+            } catch (IOException e) {
+                return "OK";
+            }
+        }
+        if (status == 404 || status == 409) {
+            throw new ReservaRechazadaException("ms-inventario rechazó " + accion + " (" + status + "): " + resp.body());
+        }
+        throw new IllegalStateException("Error " + status + " al " + accion + " stock: " + resp.body());
     }
 
     private synchronized String obtenerToken() {

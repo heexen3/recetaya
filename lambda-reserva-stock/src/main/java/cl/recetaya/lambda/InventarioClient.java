@@ -1,14 +1,24 @@
 package cl.recetaya.lambda;
 
-/** Acceso a ms-inventario (a través del API Gateway). Interfaz para poder probar el handler sin red. */
+import java.util.List;
+
+/** Acceso a las reservas de ms-inventario (a través del API Gateway). Interfaz para probar el handler sin red. */
 public interface InventarioClient {
 
     /**
-     * Reserva (descuenta) stock.
+     * Reserva (descuenta) el stock de toda la receta en una sola operación atómica e idempotente.
      *
-     * @throws ReservaRechazadaException si ms-inventario rechaza la reserva (stock insuficiente / inexistente)
+     * @return operación realizada por inventario (RESERVADA o YA_EXISTIA)
+     * @throws ReservaRechazadaException si inventario la rechaza (stock insuficiente / inexistente)
      */
-    void reservar(long medicamentoId, long sucursalId, int cantidad);
+    String reservar(long recetaId, long sucursalId, List<EventoReceta.Detalle> detalles);
+
+    /**
+     * Libera la reserva de una receta anulada (devuelve el stock). Idempotente.
+     *
+     * @return operación realizada (LIBERADA o YA_EXISTIA)
+     */
+    String liberar(long recetaId);
 
     /** Rechazo de negocio (HTTP 404/409): reintentar no lo soluciona. */
     class ReservaRechazadaException extends RuntimeException {
