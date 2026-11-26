@@ -17,42 +17,32 @@ El diseño prioriza **disponibilidad, escalabilidad y mantenibilidad**: la emisi
 Principios:
 - Una base de datos por microservicio (sin esquemas compartidos).
 - **API Gateway con JWT**: Todo el tráfico externo ingresa por el puerto `8080`. El Gateway valida el token JWT emitido por `ms-auth`, rechaza peticiones no autorizadas (`401`) e inyecta las cabeceras `X-Auth-User` y `X-Auth-Role` hacia los servicios internos.
-- Procesos síncronos: login, consultas y dispensación. Proceso asíncrono: reserva de stock tras emitir una receta (diseño objetivo: Amazon SQS + AWS Lambda).
+- Procesos síncronos: login, consultas y dispensación. Proceso asíncrono: reserva de stock tras emitir una receta. `ms-recetas` publica `RECETA_EMITIDA` en **Amazon SQS** y la función **AWS Lambda** `lambda-reserva-stock` reserva el stock en `ms-inventario`.
+- En la nube, **AWS API Gateway (HTTP API)** es la entrada pública HTTPS (throttling, CORS, logs) delante del gateway Spring desplegado en un clúster **Docker Swarm** sobre EC2.
 
 ## Stack
 
-Java 21 · Spring Boot 3.3.5 · Spring Cloud Gateway (2023.0.3) · Spring Data JPA / Hibernate · Bean Validation · Lombok · Spring Security · JJWT (0.12.6) · PostgreSQL 16 · Maven · Docker / Docker Compose
+Java 21 · Spring Boot 3.3.5 · Spring Cloud Gateway (2023.0.3) · Spring Data JPA / Hibernate · Bean Validation · Lombok · Spring Security · JJWT (0.12.6) · PostgreSQL 16 · Maven · Docker / Docker Compose / Docker Swarm · AWS (SQS, Lambda, API Gateway, EC2, CloudFormation) · GitHub Actions · JUnit 5 / Mockito
 
 ## Estructura del repositorio
 
 ```
 recetaya/
-├── docker-compose.yml
-├── README.md
-├── api-gateway/
-│   ├── Dockerfile
-│   ├── pom.xml
-│   └── src/main/java/cl/recetaya/gateway/
-│       ├── filter/
-│       │   ├── JwtAuthenticationFilter.java
-│       │   └── JwtAuthGatewayFilterFactory.java
-│       └── GatewayApplication.java
-├── ms-auth/
-│   ├── Dockerfile
-│   ├── pom.xml
-│   └── src/main/java/cl/recetaya/auth/
-├── ms-recetas/
-│   ├── Dockerfile
-│   ├── pom.xml
-│   └── src/main/java/cl/recetaya/recetas/
-├── ms-inventario/
-│   ├── Dockerfile
-│   ├── pom.xml
-│   └── src/main/java/cl/recetaya/inventario/
-└── ms-dispensacion/
-    ├── Dockerfile
-    ├── pom.xml
-    └── src/main/java/cl/recetaya/dispensacion/
+├── docker-compose.yml            # entorno local (solo publica el gateway :8080)
+├── docker-compose.debug.yml      # override: expone puertos internos para depurar
+├── docker-compose.sqs-local.yml  # override: SQS local (ElasticMQ) para probar el productor
+├── docker-stack.yml              # despliegue en Docker Swarm
+├── .env.example                  # variables y secretos (copiar a .env)
+├── postman_collection.json
+├── scripts/                      # swarm-init, swarm-join-worker, deploy-stack, scale
+├── infra/                        # cloudformation.yml, provision.sh, destroy.sh (AWS Learner Lab)
+├── .github/workflows/ci-cd.yml   # pipeline CI/CD
+├── docs/GUION-VIDEO.md           # guion del video EP3
+├── api-gateway/                  # Spring Cloud Gateway + JWT + X-Origin-Verify
+├── ms-auth/  ms-recetas/  ms-inventario/  ms-dispensacion/
+│   ├── Dockerfile  .dockerignore  pom.xml
+│   └── src/main/java/...  src/test/java/...
+└── lambda-reserva-stock/         # función serverless (AWS Lambda, Java 21)
 ```
 
 ## Requisitos
@@ -203,6 +193,48 @@ docker stack ps recetaya
   - Solo el Gateway publica un puerto.
   - Los contenedores corren como usuario no-root.
 - **Recursos**: `limits`/`reservations` de memoria y CPU, junto con `MaxRAMPercentage`, evitan que una JVM acapare el nodo.
+
+## Nube (AWS) y CI/CD
+
+Todo está pensado para **AWS Academy Learner Lab**: usa `LabRole`, `LabInstanceProfile` y `vockey` y no crea roles IAM.
+
+| Componente | Dónde | Documentación |
+|---|---|---|
+| Cola SQS `recetaya-receta-emitida` + DLQ | `infra/cloudformation.yml` | [infra/README.md](infra/README.md) |
+| Lambda `recetaya-reserva-stock` | `lambda-reserva-stock/` | [lambda-reserva-stock/README.md](lambda-reserva-stock/README.md) |
+| API Gateway HTTP API (`ANY /api/{proxy+}`) | `infra/cloudformation.yml` | ver abajo |
+| EC2 manager + worker (Docker Swarm) | `infra/cloudformation.yml` | sección Docker Swarm |
+| Pipeline | `.github/workflows/ci-cd.yml` | ver abajo |
+
+**API Gateway como protección del backend**:
+- Es la única URL pública que se entrega, con HTTPS.
+- Aplica límites de tasa (throttling de 50 req/s y ráfaga de 100) y CORS, y registra logs de acceso en CloudWatch.
+- Elimina cualquier `X-Auth-Role`/`X-Auth-User` que envíe el cliente.
+- Agrega la cabecera secreta `X-Origin-Verify`. El gateway Spring responde `403` a toda petición que llegue directo a la IP de EC2 sin esa cabecera (`ORIGIN_VERIFY_SECRET`).
+- Después, el gateway Spring valida el JWT y cada microservicio valida el rol.
+
+**Pipeline CI/CD** (push a `master`/`main` o ejecución manual; los PR solo corren `test`):
+
+1. `test`: `mvn verify` de los 6 módulos (matriz).
+2. `docker`: build y push de las 5 imágenes a Docker Hub (`<usuario>/recetaya-<servicio>:<sha>` y `:latest`).
+3. `provision`: `infra/provision.sh`, que sube el jar de la Lambda a S3 y ejecuta `aws cloudformation deploy` (SQS, DLQ, Lambda, API Gateway, EC2 y security group).
+4. `deploy-lambda`: `aws lambda update-function-code` + `publish-version`.
+5. `deploy-swarm`: por SSH al manager, crea `.env`, hace `docker login` y ejecuta `scripts/deploy-stack.sh` con `TAG=<sha>`; espera a que converjan las réplicas.
+6. `smoke-test`: comprueba `401` sin token, `403` al entrar directo a EC2 y el flujo **receta → SQS → Lambda → stock descontado**.
+
+**Secrets de GitHub** (*Settings → Secrets and variables → Actions*):
+
+| Secret | Valor |
+|---|---|
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | Learner Lab → *AWS Details* → *AWS CLI* (región `us-east-1`) |
+| `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | Usuario y *Personal access token* de Docker Hub |
+| `EC2_SSH_KEY` | Contenido de `labsuser.pem` (Learner Lab → *AWS Details* → *Download PEM*) |
+| `EC2_HOST` | Opcional: IP del manager (por defecto se toma de la salida del stack) |
+| `DB_PASSWORD`, `JWT_SECRET` | Claves de la aplicación (se convierten en Docker Secrets) |
+| `ORIGIN_VERIFY_SECRET` | Secreto compartido API Gateway → gateway Spring (`openssl rand -hex 24`) |
+| `LAMBDA_SERVICE_PASSWORD` | Password del usuario de servicio `svc.lambda` que usa la Lambda |
+
+> ⚠️ **Las credenciales del Learner Lab vencen cuando termina la sesión (~4 h).** Antes de cada push o demo: *Start Lab*, copiar de nuevo `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` y `AWS_SESSION_TOKEN` en los secrets y volver a ejecutar el workflow (*Actions → CI/CD RecetaYa → Run workflow*). Con credenciales vencidas el job `provision` falla con `ExpiredToken`.
 
 ## Pruebas con Postman (Colección Incluida)
 
