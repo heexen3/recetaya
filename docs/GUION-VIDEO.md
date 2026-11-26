@@ -56,7 +56,7 @@ Opcional: abrir el visualizador en `http://<ManagerPublicIp>:8081`.
 
 ## 3. IE6: pipeline CI/CD en acción (2:00 a 3:00)
 
-Terminal local, con un cambio visible (por ejemplo el texto de un log o del README de un servicio):
+Terminal local, con un cambio en código (por ejemplo, el texto de un mensaje de log en `RecetaService`). Los cambios solo en `.md` o `docs/` no disparan el pipeline (`paths-ignore`):
 
 ```bash
 git checkout master
