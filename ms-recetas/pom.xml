@@ -60,7 +60,21 @@
                     <groupId>software.amazon.awssdk</groupId>
                     <artifactId>netty-nio-client</artifactId>
                 </exclusion>
+                <!-- apache5-client exige httpclient5 >= 5.4 y Spring Boot 3.3 fija 5.3 (NoClassDefFoundError) -->
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache5-client</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>software.amazon.awssdk</groupId>
+                    <artifactId>apache-client</artifactId>
+                </exclusion>
             </exclusions>
+        </dependency>
+        <!-- Cliente HTTP liviano del JDK para el SDK (sin dependencias extra) -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>url-connection-client</artifactId>
         </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>
