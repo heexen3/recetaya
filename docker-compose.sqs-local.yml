@@ -1,0 +1,23 @@
+# Override opcional: emula Amazon SQS en local con ElasticMQ para probar el productor (ms-recetas)
+# sin cuenta AWS. El SDK v2 respeta AWS_ENDPOINT_URL_SQS.
+#   docker compose -f docker-compose.yml -f docker-compose.sqs-local.yml up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.sqs-local.yml exec sqs-local \
+#       sh -c 'wget -qO- "http://localhost:9324/000000000000/recetaya-receta-emitida?Action=ReceiveMessage"'
+services:
+  sqs-local:
+    image: softwaremill/elasticmq-native:1.7.1
+    networks: [recetaya-net]
+    volumes:
+      - ./infra/elasticmq.conf:/opt/elasticmq.conf:ro
+
+  ms-recetas:
+    environment:
+      EVENTOS_PUBLICADOR: sqs
+      SQS_QUEUE_URL: http://sqs-local:9324/000000000000/recetaya-receta-emitida
+      AWS_ENDPOINT_URL_SQS: http://sqs-local:9324
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    depends_on:
+      sqs-local:
+        condition: service_started
