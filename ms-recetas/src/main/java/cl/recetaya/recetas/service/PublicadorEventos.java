@@ -11,5 +11,9 @@ import cl.recetaya.recetas.model.Receta;
  * </ul>
  */
 public interface PublicadorEventos {
+    /** RECETA_EMITIDA: la función serverless reserva el stock. */
     void recetaEmitida(Receta receta);
+
+    /** RECETA_ANULADA: la función serverless libera el stock reservado. */
+    void recetaAnulada(Receta receta);
 }

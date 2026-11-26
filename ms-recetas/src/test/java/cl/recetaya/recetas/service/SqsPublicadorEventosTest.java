@@ -66,6 +66,20 @@ class SqsPublicadorEventosTest {
     }
 
     @Test
+    void publicaRecetaAnulada() throws Exception {
+        SqsClient sqs = mock(SqsClient.class);
+        when(sqs.sendMessage(any(SendMessageRequest.class))).thenReturn(SendMessageResponse.builder().build());
+
+        new SqsPublicadorEventos(sqs, new ObjectMapper(), URL).recetaAnulada(receta());
+
+        ArgumentCaptor<SendMessageRequest> captor = ArgumentCaptor.forClass(SendMessageRequest.class);
+        verify(sqs).sendMessage(captor.capture());
+        assertThat(new ObjectMapper().readTree(captor.getValue().messageBody()).get("tipoEvento").asText())
+                .isEqualTo("RECETA_ANULADA");
+        assertThat(captor.getValue().messageAttributes().get("tipoEvento").stringValue()).isEqualTo("RECETA_ANULADA");
+    }
+
+    @Test
     void sinUrlDeColaNoArranca() {
         assertThatThrownBy(() -> new SqsPublicadorEventos(mock(SqsClient.class), new ObjectMapper(), " "))
                 .isInstanceOf(IllegalStateException.class);

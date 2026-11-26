@@ -68,6 +68,18 @@ class RecetaServiceTest {
     }
 
     @Test
+    void anularPublicaEventoDeLiberacion() {
+        Receta r = new Receta();
+        r.setId(1L);
+        r.setEstado(EstadoReceta.EMITIDA);
+        when(repo.findById(1L)).thenReturn(Optional.of(r));
+        when(repo.save(any(Receta.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThat(service.anular(1L).estado()).isEqualTo("ANULADA");
+        verify(publicador).recetaAnulada(r);
+    }
+
+    @Test
     void obtenerRecetaInexistenteLanza404() {
         when(repo.findById(99L)).thenReturn(Optional.empty());
         assertThatThrownBy(() -> service.obtener(99L)).isInstanceOf(RecursoNoEncontradoException.class);

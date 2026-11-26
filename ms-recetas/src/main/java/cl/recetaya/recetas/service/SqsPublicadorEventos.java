@@ -19,7 +19,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Publica el evento "receta emitida" en una cola Amazon SQS.
+ * Publica los eventos de recetas (RECETA_EMITIDA y RECETA_ANULADA) en una cola Amazon SQS.
  * El consumidor (función serverless) reserva el stock de forma asíncrona,
  * así la emisión de recetas no depende de que ms-inventario esté disponible.
  *
@@ -31,6 +31,7 @@ import java.util.Map;
 public class SqsPublicadorEventos implements PublicadorEventos {
 
     public static final String TIPO_EVENTO = "RECETA_EMITIDA";
+    public static final String TIPO_ANULADA = "RECETA_ANULADA";
 
     private static final Logger log = LoggerFactory.getLogger(SqsPublicadorEventos.class);
 
@@ -51,25 +52,38 @@ public class SqsPublicadorEventos implements PublicadorEventos {
 
     @Override
     public void recetaEmitida(Receta receta) {
-        String cuerpo = serializar(receta);
+        publicar(receta, TIPO_EVENTO);
+    }
+
+    @Override
+    public void recetaAnulada(Receta receta) {
+        publicar(receta, TIPO_ANULADA);
+    }
+
+    private void publicar(Receta receta, String tipo) {
+        String cuerpo = serializar(receta, tipo);
         SendMessageRequest.Builder req = SendMessageRequest.builder()
                 .queueUrl(queueUrl)
                 .messageBody(cuerpo)
                 .messageAttributes(Map.of("tipoEvento", MessageAttributeValue.builder()
-                        .dataType("String").stringValue(TIPO_EVENTO).build()));
+                        .dataType("String").stringValue(tipo).build()));
         if (queueUrl.endsWith(".fifo")) {
             // Colas FIFO: agrupa por receta y deduplica por id
             req.messageGroupId("receta-" + receta.getId())
-               .messageDeduplicationId(TIPO_EVENTO + "-" + receta.getId());
+               .messageDeduplicationId(tipo + "-" + receta.getId());
         }
         SendMessageResponse resp = sqs.sendMessage(req.build());
-        log.info("EVENTO {} publicado en SQS: recetaId={} messageId={}", TIPO_EVENTO, receta.getId(), resp.messageId());
+        log.info("EVENTO {} publicado en SQS: recetaId={} messageId={}", tipo, receta.getId(), resp.messageId());
     }
 
     /** Construye el JSON del evento (contrato que consumirá la función serverless). */
     String serializar(Receta receta) {
+        return serializar(receta, TIPO_EVENTO);
+    }
+
+    String serializar(Receta receta, String tipo) {
         Map<String, Object> evento = new LinkedHashMap<>();
-        evento.put("tipoEvento", TIPO_EVENTO);
+        evento.put("tipoEvento", tipo);
         evento.put("recetaId", receta.getId());
         evento.put("pacienteRut", receta.getPacienteRut());
         evento.put("medicoNombre", receta.getMedicoNombre());

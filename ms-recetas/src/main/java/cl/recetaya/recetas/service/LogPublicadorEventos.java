@@ -23,4 +23,9 @@ public class LogPublicadorEventos implements PublicadorEventos {
         log.info("EVENTO: receta emitida id={} paciente={} detalles={}",
                 receta.getId(), receta.getPacienteRut(), receta.getDetalles().size());
     }
+
+    @Override
+    public void recetaAnulada(Receta receta) {
+        log.info("EVENTO: receta anulada id={} paciente={}", receta.getId(), receta.getPacienteRut());
+    }
 }
