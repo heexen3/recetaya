@@ -1,156 +1,172 @@
+# ------------------------------------------------------------------
+# RecetaYa - entorno local con Docker Compose
+#   cp .env.example .env   (y edita los valores)
+#   docker compose up --build
+# Solo el API Gateway (8080) se publica en el host. Las BDs y los
+# microservicios quedan en la red interna 'recetaya-net'.
+# Para depurar con puertos expuestos:
+#   docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
+# ------------------------------------------------------------------
+name: recetaya
+
+x-db: &db
+  image: postgres:16.6-alpine
+  restart: unless-stopped
+  environment: &db-env
+    POSTGRES_USER: ${DB_USER:?Define DB_USER en .env}
+    POSTGRES_PASSWORD: ${DB_PASSWORD:?Define DB_PASSWORD en .env}
+  networks: [recetaya-net]
+
+x-ms: &ms
+  restart: unless-stopped
+  networks: [recetaya-net]
+  environment: &ms-env
+    DB_USER: ${DB_USER}
+    DB_PASSWORD: ${DB_PASSWORD}
+    JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError}
+
 services:
 
-  # ── Bases de datos ──────────────────────────────────────────────
-
+  # -- Bases de datos (una por microservicio) ------------------------
   db-auth:
-    image: postgres:16-alpine
-    container_name: db-auth
+    <<: *db
     environment:
+      <<: *db-env
       POSTGRES_DB: auth
-      POSTGRES_USER: recetaya
-      POSTGRES_PASSWORD: recetaya123
-    ports:
-      - "5431:5432"
     volumes:
       - db-auth-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U recetaya -d auth"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d auth"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   db-recetas:
-    image: postgres:16-alpine
-    container_name: db-recetas
+    <<: *db
     environment:
+      <<: *db-env
       POSTGRES_DB: recetas
-      POSTGRES_USER: recetaya
-      POSTGRES_PASSWORD: recetaya123
-    ports:
-      - "5432:5432"
     volumes:
       - db-recetas-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U recetaya -d recetas"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d recetas"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   db-inventario:
-    image: postgres:16-alpine
-    container_name: db-inventario
+    <<: *db
     environment:
+      <<: *db-env
       POSTGRES_DB: inventario
-      POSTGRES_USER: recetaya
-      POSTGRES_PASSWORD: recetaya123
-    ports:
-      - "5433:5432"
     volumes:
       - db-inventario-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U recetaya -d inventario"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d inventario"]
       interval: 5s
       timeout: 5s
       retries: 10
 
   db-dispensacion:
-    image: postgres:16-alpine
-    container_name: db-dispensacion
+    <<: *db
     environment:
+      <<: *db-env
       POSTGRES_DB: dispensacion
-      POSTGRES_USER: recetaya
-      POSTGRES_PASSWORD: recetaya123
-    ports:
-      - "5434:5432"
     volumes:
       - db-dispensacion-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U recetaya -d dispensacion"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d dispensacion"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  # ── Microservicios ──────────────────────────────────────────────
+  # -- Microservicios -------------------------------------------------
 
   ms-auth:
+    <<: *ms
     build: ./ms-auth
-    container_name: ms-auth
+    image: ${DOCKERHUB_USER:-recetaya}/recetaya-ms-auth:${TAG:-latest}
     environment:
+      <<: *ms-env
       DB_URL: jdbc:postgresql://db-auth:5432/auth
-      DB_USER: recetaya
-      DB_PASSWORD: recetaya123
-      JWT_SECRET: clave-secreta-muy-larga-para-firmar-tokens-jwt-recetaya-2026
-    ports:
-      - "8081:8081"
+      JWT_SECRET: ${JWT_SECRET:?Define JWT_SECRET en .env}
     depends_on:
       db-auth:
         condition: service_healthy
 
   ms-recetas:
+    <<: *ms
     build: ./ms-recetas
-    container_name: ms-recetas
+    image: ${DOCKERHUB_USER:-recetaya}/recetaya-ms-recetas:${TAG:-latest}
     environment:
+      <<: *ms-env
       DB_URL: jdbc:postgresql://db-recetas:5432/recetas
-      DB_USER: recetaya
-      DB_PASSWORD: recetaya123
-    ports:
-      - "8082:8082"
+      # Publicador del evento "receta emitida": log (default) | sqs
+      EVENTOS_PUBLICADOR: ${EVENTOS_PUBLICADOR:-log}
+      SQS_QUEUE_URL: ${SQS_QUEUE_URL:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
     depends_on:
       db-recetas:
         condition: service_healthy
 
   ms-inventario:
+    <<: *ms
     build: ./ms-inventario
-    container_name: ms-inventario
+    image: ${DOCKERHUB_USER:-recetaya}/recetaya-ms-inventario:${TAG:-latest}
     environment:
+      <<: *ms-env
       DB_URL: jdbc:postgresql://db-inventario:5432/inventario
-      DB_USER: recetaya
-      DB_PASSWORD: recetaya123
-    ports:
-      - "8083:8083"
     depends_on:
       db-inventario:
         condition: service_healthy
 
   ms-dispensacion:
+    <<: *ms
     build: ./ms-dispensacion
-    container_name: ms-dispensacion
+    image: ${DOCKERHUB_USER:-recetaya}/recetaya-ms-dispensacion:${TAG:-latest}
     environment:
+      <<: *ms-env
       DB_URL: jdbc:postgresql://db-dispensacion:5432/dispensacion
-      DB_USER: recetaya
-      DB_PASSWORD: recetaya123
       INVENTARIO_URL: http://ms-inventario:8083
       RECETAS_URL: http://ms-recetas:8082
-    ports:
-      - "8084:8084"
     depends_on:
       db-dispensacion:
         condition: service_healthy
       ms-inventario:
-        condition: service_started
+        condition: service_healthy
       ms-recetas:
-        condition: service_started
+        condition: service_healthy
+
+  # -- Punto unico de entrada ----------------------------------------
 
   api-gateway:
     build: ./api-gateway
-    container_name: api-gateway
+    image: ${DOCKERHUB_USER:-recetaya}/recetaya-api-gateway:${TAG:-latest}
+    restart: unless-stopped
+    networks: [recetaya-net]
     environment:
       AUTH_URL: http://ms-auth:8081
       RECETAS_URL: http://ms-recetas:8082
       INVENTARIO_URL: http://ms-inventario:8083
       DISPENSACION_URL: http://ms-dispensacion:8084
-      JWT_SECRET: clave-secreta-muy-larga-para-firmar-tokens-jwt-recetaya-2026
+      JWT_SECRET: ${JWT_SECRET:?Define JWT_SECRET en .env}
     ports:
       - "8080:8080"
     depends_on:
       ms-auth:
-        condition: service_started
+        condition: service_healthy
       ms-recetas:
-        condition: service_started
+        condition: service_healthy
       ms-inventario:
-        condition: service_started
+        condition: service_healthy
       ms-dispensacion:
-        condition: service_started
+        condition: service_healthy
+
+networks:
+  recetaya-net:
 
 volumes:
   db-auth-data:

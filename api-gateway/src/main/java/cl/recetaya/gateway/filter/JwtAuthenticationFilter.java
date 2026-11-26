@@ -23,7 +23,7 @@ public class JwtAuthenticationFilter {
 
     private final SecretKey key;
 
-    public JwtAuthenticationFilter(@Value("${app.jwt.secret:clave-secreta-muy-larga-para-firmar-tokens-jwt-recetaya-2026}") String secret) {
+    public JwtAuthenticationFilter(@Value("${app.jwt.secret}") String secret) {
         this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
     }
 
