@@ -60,24 +60,61 @@ recetaya/
 - Docker y Docker Compose
 - Para ejecutar sin Docker: JDK 21 y Maven 3.9+ (y un PostgreSQL accesible)
 
-## Cómo ejecutar
+## Cómo ejecutar (local con Docker Compose)
 
 ```bash
 git clone <url-del-repositorio>
 cd recetaya
-docker compose up --build
+cp .env.example .env        # edita DB_PASSWORD y JWT_SECRET (openssl rand -base64 48)
+docker compose up --build   # o: docker compose up -d --build --wait
 ```
 
 El punto único de entrada del sistema queda disponible en:
 - **API Gateway**: `http://localhost:8080`
 
-(Los microservicios internos continúan accesibles directamente en los puertos 8081-8084 para depuración).
+Las bases de datos y los microservicios **ya no publican puertos en el host**: solo son accesibles dentro de la red interna `recetaya-net` (el tráfico externo debe pasar por el Gateway, que valida el JWT). Para depurar con los puertos 8081-8084 y 5431-5434 expuestos:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
+```
 
 Para detener y borrar datos: `docker compose down -v`.
+
+### Configuración y secretos
+
+Ninguna clave está escrita en el código. Todo se toma de variables de entorno (archivo `.env`, que está en `.gitignore`; ver `.env.example`) o, en Docker Swarm, de **Docker Secrets** montados en `/run/secrets` (`spring.config.import=optional:configtree:/run/secrets/`).
+
+| Variable | Uso |
+|---|---|
+| `DB_USER`, `DB_PASSWORD` | Credenciales PostgreSQL |
+| `JWT_SECRET` | Clave HMAC compartida por `ms-auth` y `api-gateway` (≥ 32 caracteres) |
+| `DOCKERHUB_USER`, `TAG` | Nombre/versión de las imágenes en Docker Hub |
+| `EVENTOS_PUBLICADOR` | `log` (por defecto) o `sqs` |
+| `SQS_QUEUE_URL`, `AWS_REGION` | Cola Amazon SQS del evento "receta emitida" |
+| `JPA_SHOW_SQL` | `true` para ver el SQL en consola (por defecto `false`) |
+
+### Imágenes Docker
+
+Cada microservicio tiene un `Dockerfile` multi-stage: compila con `maven:3.9.16-eclipse-temurin-21-alpine` usando caché de dependencias de BuildKit, extrae el jar en capas (`jarmode=tools`) y lo ejecuta sobre `eclipse-temurin:21.0.13.1_2-jre-alpine` con usuario **no-root**, `JAVA_OPTS` con `-XX:MaxRAMPercentage=75.0` y `HEALTHCHECK` contra `/actuator/health`. Cada servicio tiene su `.dockerignore`.
+
+### Tests
+
+```bash
+cd ms-recetas && mvn verify      # repetir en cada módulo
+```
+
+Pruebas unitarias con JUnit 5 + Mockito (servicios, JWT, validación de rol, publicador SQS) y un test de contexto por servicio sobre H2 en memoria (perfil `test`).
 
 ## API (Acceso centralizado vía API Gateway en puerto 8080)
 
 Todas las rutas requieren la cabecera `Authorization: Bearer <token>`, excepto las rutas públicas de autenticación (`/api/auth/registro` y `/api/auth/login`).
+
+**Autorización por rol**: el Gateway propaga el rol del JWT en la cabecera `X-Auth-Role` (y elimina esa cabecera si la envía el cliente). Los microservicios responden `403 Forbidden` si el rol no corresponde:
+
+| Operación | Rol requerido |
+|---|---|
+| `POST /api/recetas` (emitir) y `PATCH /api/recetas/{id}/anular` | `MEDICO` |
+| `POST /api/dispensaciones` (y el `PATCH /api/recetas/{id}/dispensar` interno) | `FARMACEUTICO` |
 
 ### Rutas disponibles en el Gateway:
 
@@ -92,7 +129,80 @@ Todas las rutas requieren la cabecera `Authorization: Bearer <token>`, excepto l
 | `ms-inventario`| `/api/stock/**` | GET, PUT | Sí (JWT) |
 | `ms-dispensacion` | `/api/dispensaciones/**` | GET, POST | Sí (JWT) |
 
-Errores devueltos: `401` falta o token inválido, `404` recurso inexistente, `409` conflicto de estado o stock insuficiente, `400` validación; formato `{"error": "..."}`.
+Errores devueltos: `401` falta o token inválido, `403` rol sin permiso, `404` recurso inexistente, `409` conflicto de estado o stock insuficiente, `400` validación; formato `{"error": "..."}`.
+
+## Despliegue en Docker Swarm
+
+Archivos: `docker-stack.yml` y `scripts/` (`swarm-init.sh`, `swarm-join-worker.sh`, `deploy-stack.sh`, `scale.sh`).
+
+### 1. Publicar las imágenes en Docker Hub
+
+Swarm no construye imágenes: cada nodo las descarga del registry.
+
+```bash
+docker login
+docker compose build                 # etiqueta ${DOCKERHUB_USER}/recetaya-<servicio>:${TAG}
+docker compose push
+```
+
+(En el pipeline CI/CD esto lo hace GitHub Actions.)
+
+### 2. Crear el clúster
+
+En el nodo **manager**:
+
+```bash
+./scripts/swarm-init.sh               # o: ./scripts/swarm-init.sh <IP_PRIVADA_DEL_MANAGER>
+```
+
+El script imprime los comandos `docker swarm join` para workers y managers. Para ver los tokens de nuevo: `docker swarm join-token worker` o `docker swarm join-token manager`.
+
+### 3. Añadir nodos
+
+**Worker** (en cada máquina worker):
+
+```bash
+./scripts/swarm-join-worker.sh <IP_MANAGER> <TOKEN_WORKER>
+```
+
+**Manager adicional**: usa el mismo script con el token de `docker swarm join-token -q manager`. Usa un número impar de managers (1, 3 o 5) para mantener el quórum de Raft: con 3 managers el clúster tolera la caída de 1.
+
+Verifica en el manager con `docker node ls`. Entre nodos deben estar abiertos los puertos `2377/tcp`, `7946/tcp+udp`, `4789/udp` y el protocolo ESP (IP 50), porque la red overlay va cifrada.
+
+### 4. Desplegar el stack
+
+```bash
+cp .env.example .env    # DOCKERHUB_USER, TAG, DB_USER, DB_PASSWORD, JWT_SECRET
+./scripts/deploy-stack.sh
+docker stack services recetaya
+docker stack ps recetaya
+```
+
+`deploy-stack.sh` crea los Docker Secrets (`recetaya_db_user`, `recetaya_db_password` y `recetaya_jwt_secret`) si no existen y ejecuta `docker stack deploy --with-registry-auth`. El Gateway queda en `http://<IP-de-cualquier-nodo>:8080`, gracias a la routing mesh. El visualizador opcional queda en `:8081`.
+
+### 5. Escalar
+
+```bash
+./scripts/scale.sh ms-recetas 4       # hacia arriba
+./scripts/scale.sh ms-recetas 1       # hacia abajo
+# equivalente: docker service scale recetaya_ms-recetas=4
+```
+
+### Decisiones de diseño del stack
+
+- **Escalabilidad**: los microservicios y el Gateway son stateless, con `replicas: 2` (configurable con `MS_REPLICAS` y `GATEWAY_REPLICAS`). Se escalan en caliente y la routing mesh y el DNS interno de Swarm balancean la carga entre réplicas.
+- **Disponibilidad**:
+  - `restart_policy` reinicia las tareas caídas.
+  - `HEALTHCHECK` saca de rotación las réplicas no sanas.
+  - Las réplicas se reparten entre nodos.
+  - `update_config` hace un rolling update de una réplica a la vez, con `order: start-first` (sin downtime) y `failure_action: rollback`.
+- **Datos**: cada PostgreSQL tiene 1 réplica, fijada al manager (`placement: node.role == manager`), porque su volumen es local a ese nodo.
+- **Seguridad**:
+  - Las claves viajan como Docker Secrets, no como variables de entorno.
+  - La red overlay `backend` va cifrada.
+  - Solo el Gateway publica un puerto.
+  - Los contenedores corren como usuario no-root.
+- **Recursos**: `limits`/`reservations` de memoria y CPU, junto con `MaxRAMPercentage`, evitan que una JVM acapare el nodo.
 
 ## Pruebas con Postman (Colección Incluida)
 
@@ -106,7 +216,7 @@ El proyecto incluye la colección oficial en el archivo [`postman_collection.jso
 
 ### 2. Gestión automática del Token JWT
 - Al ejecutar la petición **`1.3 Login`**, Postman ejecuta un script de pruebas integrado que **captura automáticamente el token JWT** de la respuesta y lo asigna a la variable de colección `{{jwtToken}}`.
-- Todas las peticiones posteriores de las carpetas 2, 3 y 4 ya tienen configurado `Authorization: Bearer {{jwtToken}}`, por lo que **no necesitas copiar y pegar el token manualmente**.
+- Todas las peticiones posteriores de las carpetas 2 y 3 ya tienen configurado `Authorization: Bearer {{jwtToken}}` (las de dispensación usan `{{jwtTokenFarm}}`), por lo que **no necesitas copiar y pegar el token manualmente**.
 
 ### 3. Flujo guiado de pruebas (orden sugerido)
 
@@ -115,6 +225,7 @@ El proyecto incluye la colección oficial en el archivo [`postman_collection.jso
    - `1.2 Registro Farmacéutico`: Crea a `farm.garcia` con rol `FARMACEUTICO` (Retorna `201 Created`).
    - `1.3 Login`: Inicia sesión con `dr.perez` y almacena el token JWT (Retorna `200 OK`).
    - `1.4 Listar Usuarios`: Comprueba el acceso a rutas protegidas con token (Retorna `200 OK`).
+   - `1.5 Login Farmacéutico`: Inicia sesión con `farm.garcia` y guarda su token en `{{jwtTokenFarm}}`, usado por la carpeta 4 (Retorna `200 OK`).
 
 2. **2. Inventario (`ms-inventario`)**:
    - `2.1 Crear Sucursal`: Registra "Sucursal Centro" (Retorna `201 Created`).
@@ -138,6 +249,7 @@ El proyecto incluye la colección oficial en el archivo [`postman_collection.jso
    - `5.1 Petición Sin Token`: Verifica que el Gateway rechaza accesos sin JWT con `401 Unauthorized`.
    - `5.2 Dispensar Receta Ya Dispensada`: Intenta dispensar nuevamente la misma receta y verifica la respuesta de conflicto `409 Conflict`.
    - `5.3 Consultar Receta Inexistente`: Consulta un ID inválido y verifica la respuesta `404 Not Found`.
+   - `5.4 Médico intenta dispensar`: Con el token del médico, verifica la respuesta `403 Forbidden` (solo `FARMACEUTICO` dispensa).
 
 ### 4. Ejecución en lote (Collection Runner)
 Para demostraciones o grabación del video de entrega:
