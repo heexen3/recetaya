@@ -9,12 +9,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestTemplate;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -24,6 +26,8 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class DispensacionServiceTest {
+
+    private static final String CONSUMIR = "http://inv/api/reservas/receta/1/consumir";
 
     private DispensacionRepository repo;
     private RestTemplate rest;
@@ -37,6 +41,7 @@ class DispensacionServiceTest {
         repo = mock(DispensacionRepository.class);
         rest = mock(RestTemplate.class);
         service = new DispensacionService(repo, rest, "http://inv", "http://rec");
+        when(repo.save(any(Dispensacion.class))).thenAnswer(inv -> inv.getArgument(0));
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -45,52 +50,78 @@ class DispensacionServiceTest {
                 .thenReturn((ResponseEntity) ResponseEntity.ok(Map.of("id", 1, "estado", estado)));
     }
 
-    @Test
-    void recetaYaDispensadaNoDescuentaStock() {
-        recetaEnEstado("DISPENSADA");
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private void inventarioResponde(String operacion) {
+        when(rest.exchange(eq(CONSUMIR), eq(HttpMethod.POST), any(HttpEntity.class), eq(Map.class)))
+                .thenReturn((ResponseEntity) ResponseEntity.ok(Map.of("estado", "CONSUMIDA", "operacion", operacion)));
+    }
 
-        assertThatThrownBy(() -> service.dispensar(req, "FARMACEUTICO", "farm.garcia"))
-                .isInstanceOf(DispensacionException.class)
-                .hasMessageContaining("no puede ser dispensada");
-        verify(rest, never()).exchange(eq("http://inv/api/stock/reservar"), any(), any(HttpEntity.class), eq(Void.class));
-        verify(repo, never()).save(any());
+    private void recetasMarcaDispensada() {
+        when(rest.exchange(eq("http://rec/api/recetas/1/dispensar"), eq(HttpMethod.PUT), any(HttpEntity.class), eq(Void.class)))
+                .thenReturn(ResponseEntity.ok().build());
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void dispensarDescuentaStockMarcaRecetaYPropagaRol() {
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    void conReservaPreviaNoVuelveADescontarYPropagaRol() {
         recetaEnEstado("EMITIDA");
-        when(rest.exchange(anyString(), eq(HttpMethod.PUT), any(HttpEntity.class), eq(Void.class)))
-                .thenReturn(ResponseEntity.ok().build());
-        when(repo.save(any(Dispensacion.class))).thenAnswer(inv -> inv.getArgument(0));
+        inventarioResponde("RESERVA_CONSUMIDA");
+        recetasMarcaDispensada();
 
         var resp = service.dispensar(req, "FARMACEUTICO", "farm.garcia");
 
-        assertThat(resp.recetaId()).isEqualTo(1L);
+        assertThat(resp.operacionStock()).isEqualTo("RESERVA_CONSUMIDA");
         ArgumentCaptor<HttpEntity> captor = ArgumentCaptor.forClass(HttpEntity.class);
-        verify(rest).exchange(eq("http://inv/api/stock/reservar"), eq(HttpMethod.PUT), captor.capture(), eq(Void.class));
-        verify(rest).exchange(eq("http://rec/api/recetas/1/dispensar"), eq(HttpMethod.PUT), any(HttpEntity.class), eq(Void.class));
-        assertThat(captor.getValue().getHeaders().getFirst("X-Auth-Role")).isEqualTo("FARMACEUTICO");
+        verify(rest).exchange(eq(CONSUMIR), eq(HttpMethod.POST), captor.capture(), eq(Map.class));
+        HttpHeaders headers = captor.getValue().getHeaders();
+        assertThat(headers.getFirst("X-Auth-Role")).isEqualTo("FARMACEUTICO");
+        Map<String, Object> body = (Map<String, Object>) captor.getValue().getBody();
+        assertThat(body.get("sucursalId")).isEqualTo(1L);
+        assertThat((List<?>) body.get("detalles")).hasSize(1);
+        // nunca usa el descuento directo antiguo
+        verify(rest, never()).exchange(contains("/api/stock/reservar"), any(), any(HttpEntity.class), any(Class.class));
         verify(repo).save(any(Dispensacion.class));
     }
 
     @Test
-    void stockInsuficienteNoRegistraDispensacion() {
+    void sinReservaInventarioDescuentaDirecto() {
         recetaEnEstado("EMITIDA");
-        when(rest.exchange(eq("http://inv/api/stock/reservar"), eq(HttpMethod.PUT), any(HttpEntity.class), eq(Void.class)))
-                .thenThrow(HttpClientErrorException.create(HttpStatus.CONFLICT, "conflict", null, null, null));
+        inventarioResponde("DESCUENTO_DIRECTO");
+        recetasMarcaDispensada();
+
+        assertThat(service.dispensar(req, "FARMACEUTICO", "farm.garcia").operacionStock())
+                .isEqualTo("DESCUENTO_DIRECTO");
+    }
+
+    @Test
+    void recetaNoEmitidaNoTocaInventario() {
+        recetaEnEstado("ANULADA");
 
         assertThatThrownBy(() -> service.dispensar(req, "FARMACEUTICO", "farm.garcia"))
                 .isInstanceOf(DispensacionException.class)
-                .hasMessageContaining("Stock insuficiente");
+                .hasMessageContaining("no puede ser dispensada");
+        verify(rest, never()).exchange(eq(CONSUMIR), any(), any(HttpEntity.class), eq(Map.class));
+        verify(repo, never()).save(any());
+    }
+
+    @Test
+    void conflictoDeInventarioSePropagaConSuMensaje() {
+        recetaEnEstado("EMITIDA");
+        when(rest.exchange(eq(CONSUMIR), eq(HttpMethod.POST), any(HttpEntity.class), eq(Map.class)))
+                .thenThrow(HttpClientErrorException.create(HttpStatus.CONFLICT, "Conflict", null,
+                        "{\"error\": \"Stock insuficiente del medicamento 1\"}".getBytes(StandardCharsets.UTF_8),
+                        StandardCharsets.UTF_8));
+
+        assertThatThrownBy(() -> service.dispensar(req, "FARMACEUTICO", "farm.garcia"))
+                .isInstanceOf(DispensacionException.class)
+                .hasMessageContaining("Stock insuficiente del medicamento 1");
         verify(repo, never()).save(any());
     }
 
     @Test
     void carreraRecetaDispensadaEntreMedioDevuelveConflicto() {
         recetaEnEstado("EMITIDA");
-        when(rest.exchange(eq("http://inv/api/stock/reservar"), eq(HttpMethod.PUT), any(HttpEntity.class), eq(Void.class)))
-                .thenReturn(ResponseEntity.ok().build());
+        inventarioResponde("RESERVA_CONSUMIDA");
         when(rest.exchange(eq("http://rec/api/recetas/1/dispensar"), eq(HttpMethod.PUT), any(HttpEntity.class), eq(Void.class)))
                 .thenThrow(HttpClientErrorException.create(HttpStatus.CONFLICT, "conflict", null, null, null));
 

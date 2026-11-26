@@ -61,7 +61,8 @@ public class DispensacionService {
     /**
      * Registra una dispensación:
      * 0. Verifica que la receta esté EMITIDA (GET /api/recetas/{id}).
-     * 1. Para cada detalle, descuenta stock en ms-inventario (PUT /api/stock/reservar).
+     * 1. Consume la reserva de stock en ms-inventario (POST /api/reservas/receta/{id}/consumir):
+     *    si la Lambda ya reservó, NO se vuelve a descontar; si aún no hay reserva, se descuenta ahora.
      * 2. Marca la receta como DISPENSADA en ms-recetas (PUT /api/recetas/{id}/dispensar).
      * 3. Persiste el registro de dispensación.
      */
@@ -72,10 +73,8 @@ public class DispensacionService {
         // 0. Validar la receta ANTES de tocar el stock (evita descontar stock de una receta
         //    ya dispensada/anulada, que luego sería rechazada con 409 sin compensación)
         verificarRecetaDispensable(headers, req.recetaId());
-        // 1. Descontar stock por cada medicamento
-        for (DetalleDispensacionRequest detalle : req.detalles()) {
-            descontarStock(headers, req.sucursalId(), detalle.medicamentoId(), detalle.cantidadDispensada());
-        }
+        // 1. Consumir la reserva (sin doble descuento)
+        String operacionStock = consumirReserva(headers, req);
 
         // 2. Marcar receta como DISPENSADA
         marcarRecetaDispensada(headers, req.recetaId());
@@ -94,7 +93,7 @@ public class DispensacionService {
             dispensacion.agregarDetalle(detalle);
         });
 
-        return DispensacionResponse.from(repo.save(dispensacion));
+        return DispensacionResponse.from(repo.save(dispensacion), operacionStock);
     }
 
     /** Consulta la receta en ms-recetas y exige que esté EMITIDA. */
@@ -115,25 +114,41 @@ public class DispensacionService {
         }
     }
 
-    /** Llamada síncrona a ms-inventario para descontar stock. */
-    private void descontarStock(HttpHeaders headers, Long sucursalId, Long medicamentoId, int cantidad) {
-        String url = inventarioUrl + "/api/stock/reservar";
+    /**
+     * Llamada síncrona a ms-inventario: consume la reserva de la receta con lo efectivamente entregado.
+     * Devuelve la operación realizada (RESERVA_CONSUMIDA o DESCUENTO_DIRECTO).
+     */
+    @SuppressWarnings("unchecked")
+    private String consumirReserva(HttpHeaders headers, DispensacionRequest req) {
+        String url = inventarioUrl + "/api/reservas/receta/" + req.recetaId() + "/consumir";
         Map<String, Object> body = Map.of(
-                "medicamentoId", medicamentoId,
-                "sucursalId", sucursalId,
-                "cantidad", cantidad);
+                "sucursalId", req.sucursalId(),
+                "detalles", req.detalles().stream()
+                        .map(d -> Map.of("medicamentoId", d.medicamentoId(), "cantidad", d.cantidadDispensada()))
+                        .toList());
         try {
-            restTemplate.exchange(url, HttpMethod.PUT, new HttpEntity<>(body, headers), Void.class);
-            log.info("Stock descontado: medicamento={} sucursal={} cantidad={}", medicamentoId, sucursalId, cantidad);
+            Map<String, Object> resp = restTemplate.exchange(url, HttpMethod.POST,
+                    new HttpEntity<>(body, headers), Map.class).getBody();
+            String operacion = resp == null ? null : String.valueOf(resp.get("operacion"));
+            log.info("Stock de receta {}: {}", req.recetaId(), operacion);
+            return operacion;
         } catch (HttpClientErrorException.Conflict ex) {
-            throw new DispensacionException("Stock insuficiente para medicamento " + medicamentoId
-                    + " en sucursal " + sucursalId);
+            throw new DispensacionException("Inventario rechazó la dispensación: " + mensaje(ex));
         } catch (HttpClientErrorException.NotFound ex) {
-            throw new DispensacionException("No hay registro de stock para medicamento " + medicamentoId
-                    + " en sucursal " + sucursalId);
+            throw new DispensacionException("Inventario: " + mensaje(ex));
         } catch (Exception ex) {
             throw new DispensacionException("Error al comunicarse con ms-inventario: " + ex.getMessage());
         }
+    }
+
+    /** Extrae el campo "error" del cuerpo JSON de la respuesta de otro microservicio. */
+    private static String mensaje(HttpClientErrorException ex) {
+        String cuerpo = ex.getResponseBodyAsString();
+        int i = cuerpo.indexOf("\"error\"");
+        if (i < 0) return cuerpo.isBlank() ? ex.getStatusText() : cuerpo;
+        int ini = cuerpo.indexOf('"', cuerpo.indexOf(':', i) + 1);
+        int fin = cuerpo.lastIndexOf('"');
+        return ini >= 0 && fin > ini ? cuerpo.substring(ini + 1, fin) : cuerpo;
     }
 
     /** Llamada síncrona a ms-recetas para marcar como dispensada. */
