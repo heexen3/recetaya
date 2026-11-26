@@ -252,30 +252,55 @@ jobs:
         run: |
           CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://$HOST:8080/api/recetas")
           echo "Directo a EC2 -> $CODE"; test "$CODE" = "403"
-      - name: Flujo receta -> SQS -> Lambda -> inventario
+      - name: Flujo receta -> SQS -> Lambda -> reserva -> dispensacion (sin doble descuento) -> anulacion
         run: |
           set -euo pipefail
           j() { python3 -c "import sys,json;print(json.load(sys.stdin)$1)"; }
           post() { curl -sf -X "$1" "$API$2" -H 'Content-Type: application/json' ${3:+-H "Authorization: Bearer $3"} -d "$4"; }
+          stock() { curl -sf "$API/api/stock/consulta?medicamentoId=$MED&sucursalId=1" -H "Authorization: Bearer $TOKEN" | j "['cantidad']"; }
+          reserva() { curl -sf "$API/api/reservas/receta/$1" -H "Authorization: Bearer $TOKEN" | j "['estado']"; }
+          esperar_stock() {   # $1 = cantidad esperada
+            for _ in $(seq 1 18); do
+              CANT=$(stock); echo "  stock medicamento $MED: $CANT (esperado $1)"
+              [ "$CANT" = "$1" ] && return 0
+              sleep 5
+            done
+            echo "El stock no llego a $1 en 90 s (revisar logs de la Lambda y la DLQ)"; return 1
+          }
+          receta() {          # $1 = cantidad -> imprime id
+            post POST /api/recetas "$TOKEN" "{\"pacienteNombre\":\"Paciente CI\",\"pacienteRut\":\"11111111-1\",\"medicoNombre\":\"Medico CI\",\"diagnostico\":\"CI\",\"detalles\":[{\"medicamentoId\":$MED,\"medicamentoNombre\":\"Med $RUN\",\"cantidad\":$1}]}" | j "['id']"
+          }
           RUN="ci${GITHUB_RUN_ID}"
           # Usuarios (registro idempotente: 409 si ya existen)
-          curl -s -o /dev/null -X POST "$API/api/auth/registro" -H 'Content-Type: application/json' \
-            -d "{\"username\":\"svc.lambda\",\"password\":\"$LAMBDA_PASSWORD\",\"nombreCompleto\":\"Servicio Lambda\",\"rol\":\"FARMACEUTICO\"}"
-          curl -s -o /dev/null -X POST "$API/api/auth/registro" -H 'Content-Type: application/json' \
-            -d "{\"username\":\"medico.$RUN\",\"password\":\"$RUN\",\"nombreCompleto\":\"Medico CI\",\"rol\":\"MEDICO\"}"
+          for U in "svc.lambda:$LAMBDA_PASSWORD:FARMACEUTICO" "medico.$RUN:$RUN:MEDICO" "farm.$RUN:$RUN:FARMACEUTICO"; do
+            IFS=: read -r NOMBRE PASS ROL <<< "$U"
+            curl -s -o /dev/null -X POST "$API/api/auth/registro" -H 'Content-Type: application/json' \
+              -d "{\"username\":\"$NOMBRE\",\"password\":\"$PASS\",\"nombreCompleto\":\"$NOMBRE\",\"rol\":\"$ROL\"}"
+          done
           TOKEN=$(post POST /api/auth/login "" "{\"username\":\"medico.$RUN\",\"password\":\"$RUN\"}" | j "['token']")
+          TOKEN_FARM=$(post POST /api/auth/login "" "{\"username\":\"farm.$RUN\",\"password\":\"$RUN\"}" | j "['token']")
           # Sucursal 1 (la que usa la Lambda por defecto) y medicamento nuevo con stock 10
           if ! curl -sf "$API/api/sucursales/1" -H "Authorization: Bearer $TOKEN" > /dev/null; then
             post POST /api/sucursales "$TOKEN" '{"nombre":"Sucursal Centro","direccion":"CI"}' > /dev/null
           fi
           MED=$(post POST /api/medicamentos "$TOKEN" "{\"codigo\":\"$RUN\",\"nombre\":\"Med $RUN\",\"principioActivo\":\"ci\"}" | j "['id']")
           post PUT /api/stock "$TOKEN" "{\"medicamentoId\":$MED,\"sucursalId\":1,\"cantidad\":10}" > /dev/null
-          # Emitir receta (productor) -> evento en SQS -> Lambda reserva 2 unidades
-          post POST /api/recetas "$TOKEN" "{\"pacienteNombre\":\"Paciente CI\",\"pacienteRut\":\"11111111-1\",\"medicoNombre\":\"Medico CI\",\"diagnostico\":\"CI\",\"detalles\":[{\"medicamentoId\":$MED,\"medicamentoNombre\":\"Med $RUN\",\"cantidad\":2}]}" > /dev/null
-          for _ in $(seq 1 18); do
-            CANT=$(curl -sf "$API/api/stock/consulta?medicamentoId=$MED&sucursalId=1" -H "Authorization: Bearer $TOKEN" | j "['cantidad']")
-            echo "Stock medicamento $MED: $CANT"
-            [ "$CANT" = "8" ] && { echo "OK: la Lambda reservo el stock via SQS"; exit 0; }
-            sleep 5
-          done
-          echo "La reserva asincrona no se reflejo en 90 s (revisar logs de la Lambda y la DLQ)"; exit 1
+
+          echo "1) Emitir receta (2 u.) -> SQS -> Lambda reserva"
+          R1=$(receta 2)
+          esperar_stock 8
+          test "$(reserva "$R1")" = "RESERVADA"
+
+          echo "2) Dispensar: consume la reserva SIN volver a descontar"
+          OP=$(post POST /api/dispensaciones "$TOKEN_FARM" "{\"recetaId\":$R1,\"sucursalId\":1,\"farmaceuticoNombre\":\"Farm CI\",\"detalles\":[{\"medicamentoId\":$MED,\"medicamentoNombre\":\"Med $RUN\",\"cantidadDispensada\":2}]}" | j "['operacionStock']")
+          echo "  operacionStock=$OP"; test "$OP" = "RESERVA_CONSUMIDA"
+          test "$(stock)" = "8"
+          test "$(reserva "$R1")" = "CONSUMIDA"
+
+          echo "3) Emitir (1 u.) y anular -> la Lambda libera la reserva"
+          R2=$(receta 1)
+          esperar_stock 7
+          curl -sf -X PATCH "$API/api/recetas/$R2/anular" -H "Authorization: Bearer $TOKEN" > /dev/null
+          esperar_stock 8
+          test "$(reserva "$R2")" = "LIBERADA"
+          echo "OK: reserva asincrona, descuento unico al dispensar y liberacion al anular"
