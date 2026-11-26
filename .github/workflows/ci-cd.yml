@@ -1,0 +1,281 @@
+# ------------------------------------------------------------------
+# RecetaYa - Pipeline CI/CD (IE4, IE5, IE6)
+#
+#  test ──► docker (build + push Docker Hub) ──┐
+#    │                                         ├─► deploy-swarm (SSH + docker stack deploy) ─┐
+#    └────► provision (CloudFormation) ────────┤                                             ├─► smoke-test
+#                                              └─► deploy-lambda ────────────────────────────┘
+#
+# Pull requests: solo 'test'. Push a master/main o ejecucion manual: pipeline completo.
+#
+# Secrets requeridos (Settings -> Secrets and variables -> Actions):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_REGION
+#       (AWS Academy Learner Lab -> AWS Details -> AWS CLI. VENCEN AL TERMINAR LA SESION (~4 h):
+#        hay que actualizarlos antes de cada push/demo o el job 'provision' falla con ExpiredToken)
+#   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN   (Docker Hub -> Account settings -> Personal access tokens)
+#   EC2_SSH_KEY                           (contenido de labsuser.pem del Learner Lab)
+#   EC2_HOST                              (opcional: IP del manager; por defecto se usa la salida del stack)
+#   DB_PASSWORD, JWT_SECRET               (claves de la aplicacion -> Docker Secrets en Swarm)
+#   ORIGIN_VERIFY_SECRET                  (secreto API Gateway -> gateway Spring)
+#   LAMBDA_SERVICE_PASSWORD               (password del usuario de servicio svc.lambda)
+# ------------------------------------------------------------------
+name: CI/CD RecetaYa
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ["**.md", "docs/**", "postman_collection.json"]
+  pull_request:
+    branches: [master, main, develop]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "21"
+  STACK_NAME: recetaya
+  IMAGE_PREFIX: ${{ secrets.DOCKERHUB_USERNAME }}/recetaya
+
+jobs:
+  # ================================================================ CI
+  test:
+    name: Build y test (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [api-gateway, ms-auth, ms-recetas, ms-inventario, ms-dispensacion, lambda-reserva-stock]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+          cache-dependency-path: ${{ matrix.module }}/pom.xml
+      - name: mvn verify
+        working-directory: ${{ matrix.module }}
+        run: mvn -B -ntp verify
+      - name: Reportes de tests
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-${{ matrix.module }}
+          path: ${{ matrix.module }}/target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ======================================================= Imagenes Docker
+  docker:
+    name: Imagen ${{ matrix.service }}
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api-gateway, ms-auth, ms-recetas, ms-inventario, ms-dispensacion]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build y push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  # ============================================ Provision de recursos cloud
+  provision:
+    name: Provision AWS (CloudFormation)
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      api_endpoint: ${{ steps.cfn.outputs.api_endpoint }}
+      queue_url: ${{ steps.cfn.outputs.queue_url }}
+      manager_ip: ${{ steps.cfn.outputs.manager_ip }}
+      lambda_name: ${{ steps.cfn.outputs.lambda_name }}
+      artifact_bucket: ${{ steps.cfn.outputs.artifact_bucket }}
+      lambda_s3_key: ${{ steps.cfn.outputs.lambda_s3_key }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+          cache-dependency-path: lambda-reserva-stock/pom.xml
+      - name: Credenciales AWS (Learner Lab, con session token)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - name: Validar plantilla
+        run: aws cloudformation validate-template --template-body file://infra/cloudformation.yml > /dev/null
+      - name: Provisionar SQS, DLQ, Lambda, API Gateway y EC2 (Swarm)
+        id: cfn
+        env:
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          STACK_NAME: ${{ env.STACK_NAME }}
+          VERSION: ${{ github.sha }}
+          LAMBDA_SERVICE_PASSWORD: ${{ secrets.LAMBDA_SERVICE_PASSWORD }}
+          ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
+        run: ./infra/provision.sh
+
+  # ================================================ Despliegue serverless
+  deploy-lambda:
+    name: Deploy Lambda
+    needs: provision
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+      - name: Actualizar codigo y publicar version
+        env:
+          FN: ${{ needs.provision.outputs.lambda_name }}
+          BUCKET: ${{ needs.provision.outputs.artifact_bucket }}
+          KEY: ${{ needs.provision.outputs.lambda_s3_key }}
+        run: |
+          aws lambda update-function-code --function-name "$FN" --s3-bucket "$BUCKET" --s3-key "$KEY" > /dev/null
+          aws lambda wait function-updated --function-name "$FN"
+          aws lambda publish-version --function-name "$FN" --description "${GITHUB_SHA::7}" \
+              --query '{Version:Version,Runtime:Runtime,LastModified:LastModified}'
+
+  # =========================================== Despliegue en Docker Swarm
+  deploy-swarm:
+    name: Deploy Swarm (EC2)
+    needs: [docker, provision]
+    runs-on: ubuntu-latest
+    env:
+      HOST: ${{ needs.provision.outputs.manager_ip || secrets.EC2_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clave SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2.pem
+          chmod 600 ~/.ssh/ec2.pem
+          for i in $(seq 1 30); do
+            ssh-keyscan -T 5 -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null && break
+            echo "Esperando SSH en $HOST ($i)..."; sleep 10
+          done
+      - name: Esperar Docker Swarm en el manager
+        run: |
+          for i in $(seq 1 30); do
+            if ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" "docker node ls" ; then exit 0; fi
+            echo "Swarm aun no listo ($i)..."; sleep 10
+          done
+          exit 1
+      - name: Copiar stack y scripts
+        run: |
+          ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" "mkdir -p ~/recetaya/scripts"
+          scp -i ~/.ssh/ec2.pem docker-stack.yml "ec2-user@$HOST:~/recetaya/"
+          scp -i ~/.ssh/ec2.pem scripts/*.sh "ec2-user@$HOST:~/recetaya/scripts/"
+      - name: docker stack deploy
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
+          SQS_QUEUE_URL: ${{ needs.provision.outputs.queue_url }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          # .env remoto (permisos 600); el script lo convierte en Docker Secrets
+          {
+            echo "DOCKERHUB_USER=$DOCKERHUB_USERNAME"
+            echo "TAG=$GITHUB_SHA"
+            echo "DB_USER=recetaya"
+            echo "DB_PASSWORD=$DB_PASSWORD"
+            echo "JWT_SECRET=$JWT_SECRET"
+            echo "ORIGIN_VERIFY_SECRET=$ORIGIN_VERIFY_SECRET"
+            echo "EVENTOS_PUBLICADOR=sqs"
+            echo "SQS_QUEUE_URL=$SQS_QUEUE_URL"
+            echo "AWS_REGION=$AWS_REGION"
+          } | ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" "umask 077 && cat > ~/recetaya/.env"
+          printf '%s' "$DOCKERHUB_TOKEN" | ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" \
+              "docker login -u '$DOCKERHUB_USERNAME' --password-stdin"
+          ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" "cd ~/recetaya && chmod +x scripts/*.sh && ./scripts/deploy-stack.sh"
+      - name: Esperar convergencia de servicios
+        run: |
+          for i in $(seq 1 40); do
+            PEND=$(ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" \
+              "docker stack services recetaya --format '{{.Replicas}}' | awk -F/ '\$1!=\$2' | wc -l")
+            if [ "$PEND" = "0" ]; then echo "Todos los servicios convergieron"; break; fi
+            echo "Servicios pendientes: $PEND ($i)"; sleep 15
+          done
+          ssh -i ~/.ssh/ec2.pem "ec2-user@$HOST" "docker node ls && docker stack services recetaya"
+
+  # ===================================================== Smoke test E2E
+  smoke-test:
+    name: Smoke test E2E en la nube
+    needs: [provision, deploy-swarm, deploy-lambda]
+    runs-on: ubuntu-latest
+    env:
+      API: ${{ needs.provision.outputs.api_endpoint }}
+      HOST: ${{ needs.provision.outputs.manager_ip || secrets.EC2_HOST }}
+      LAMBDA_PASSWORD: ${{ secrets.LAMBDA_SERVICE_PASSWORD }}
+    steps:
+      - name: Gateway sano via API Gateway
+        run: |
+          for _ in $(seq 1 30); do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' "$API/api/recetas" || true)
+            [ "$CODE" = "401" ] && { echo "OK: sin token -> 401"; exit 0; }
+            echo "Esperando API ($CODE)..."; sleep 10
+          done
+          exit 1
+      - name: Acceso directo a EC2 bloqueado (X-Origin-Verify)
+        run: |
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://$HOST:8080/api/recetas")
+          echo "Directo a EC2 -> $CODE"; test "$CODE" = "403"
+      - name: Flujo receta -> SQS -> Lambda -> inventario
+        run: |
+          set -euo pipefail
+          j() { python3 -c "import sys,json;print(json.load(sys.stdin)$1)"; }
+          post() { curl -sf -X "$1" "$API$2" -H 'Content-Type: application/json' ${3:+-H "Authorization: Bearer $3"} -d "$4"; }
+          RUN="ci${GITHUB_RUN_ID}"
+          # Usuarios (registro idempotente: 409 si ya existen)
+          curl -s -o /dev/null -X POST "$API/api/auth/registro" -H 'Content-Type: application/json' \
+            -d "{\"username\":\"svc.lambda\",\"password\":\"$LAMBDA_PASSWORD\",\"nombreCompleto\":\"Servicio Lambda\",\"rol\":\"FARMACEUTICO\"}"
+          curl -s -o /dev/null -X POST "$API/api/auth/registro" -H 'Content-Type: application/json' \
+            -d "{\"username\":\"medico.$RUN\",\"password\":\"$RUN\",\"nombreCompleto\":\"Medico CI\",\"rol\":\"MEDICO\"}"
+          TOKEN=$(post POST /api/auth/login "" "{\"username\":\"medico.$RUN\",\"password\":\"$RUN\"}" | j "['token']")
+          # Sucursal 1 (la que usa la Lambda por defecto) y medicamento nuevo con stock 10
+          if ! curl -sf "$API/api/sucursales/1" -H "Authorization: Bearer $TOKEN" > /dev/null; then
+            post POST /api/sucursales "$TOKEN" '{"nombre":"Sucursal Centro","direccion":"CI"}' > /dev/null
+          fi
+          MED=$(post POST /api/medicamentos "$TOKEN" "{\"codigo\":\"$RUN\",\"nombre\":\"Med $RUN\",\"principioActivo\":\"ci\"}" | j "['id']")
+          post PUT /api/stock "$TOKEN" "{\"medicamentoId\":$MED,\"sucursalId\":1,\"cantidad\":10}" > /dev/null
+          # Emitir receta (productor) -> evento en SQS -> Lambda reserva 2 unidades
+          post POST /api/recetas "$TOKEN" "{\"pacienteNombre\":\"Paciente CI\",\"pacienteRut\":\"11111111-1\",\"medicoNombre\":\"Medico CI\",\"diagnostico\":\"CI\",\"detalles\":[{\"medicamentoId\":$MED,\"medicamentoNombre\":\"Med $RUN\",\"cantidad\":2}]}" > /dev/null
+          for _ in $(seq 1 18); do
+            CANT=$(curl -sf "$API/api/stock/consulta?medicamentoId=$MED&sucursalId=1" -H "Authorization: Bearer $TOKEN" | j "['cantidad']")
+            echo "Stock medicamento $MED: $CANT"
+            [ "$CANT" = "8" ] && { echo "OK: la Lambda reservo el stock via SQS"; exit 0; }
+            sleep 5
+          done
+          echo "La reserva asincrona no se reflejo en 90 s (revisar logs de la Lambda y la DLQ)"; exit 1
