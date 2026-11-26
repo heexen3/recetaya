@@ -4,7 +4,7 @@
 
 | Recurso | Nombre | Propósito |
 |---|---|---|
-| SQS | `recetaya-receta-emitida` | Cola del evento `RECETA_EMITIDA` (productor: `ms-recetas`) |
+| SQS | `recetaya-receta-emitida` | Cola de los eventos `RECETA_EMITIDA` y `RECETA_ANULADA` (productor: `ms-recetas`, consumidor: la Lambda) |
 | SQS (DLQ) | `recetaya-receta-emitida-dlq` | Mensajes que fallaron 3 veces (monitoreo) |
 | Lambda | `recetaya-reserva-stock` | Consumidor serverless: reserva stock en `ms-inventario` |
 | Event source mapping | SQS → Lambda | Lotes de 5 con `ReportBatchItemFailures` |

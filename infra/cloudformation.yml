@@ -114,7 +114,7 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: !Sub "${ProjectName}-reserva-stock"
-      Description: Consume RECETA_EMITIDA desde SQS y reserva stock en ms-inventario via API Gateway
+      Description: Consume RECETA_EMITIDA y RECETA_ANULADA desde SQS y reserva o libera stock en ms-inventario via API Gateway
       Runtime: java21
       Handler: cl.recetaya.lambda.ReservaStockHandler::handleRequest
       Role: !Ref LabRoleArn

@@ -63,7 +63,7 @@ git checkout master
 git commit -am "feat: cambio para demo CI/CD" && git push
 ```
 
-En GitHub Actions, mostrar el grafo de jobs: `test` (6 módulos) → `docker` (push a Docker Hub) / `provision` (CloudFormation) → `deploy-lambda` / `deploy-swarm` → `smoke-test`. Abrir los logs de `deploy-swarm` (`docker stack deploy`) y de `smoke-test` ("OK: la Lambda reservó el stock vía SQS").
+En GitHub Actions, mostrar el grafo de jobs: `test` (6 módulos) → `docker` (push a Docker Hub) / `provision` (CloudFormation) → `deploy-lambda` / `deploy-swarm` → `smoke-test`. Abrir los logs de `deploy-swarm` (`docker stack deploy`) y de `smoke-test` ("OK: reserva asincrona, descuento unico al dispensar y liberacion al anular").
 
 Para comprobar que quedó funcional en la nube:
 
@@ -120,29 +120,35 @@ Postman (AWS): login → token → `3.2 Listar recetas` (200).
 
 ## 8. IE13: función serverless integrada (5:35 a 6:15)
 
-Mostrar `lambda-reserva-stock/src/main/java/.../ReservaStockHandler.java` (SQSEvent → `PUT /api/stock/reservar`, partial batch response) y en la consola Lambda el trigger SQS.
+Mostrar `lambda-reserva-stock/src/main/java/.../ReservaStockHandler.java` (SQSEvent → `RECETA_EMITIDA` reserva con `POST /api/reservas`, `RECETA_ANULADA` libera; partial batch response) y en la consola Lambda el trigger SQS.
 
 ```bash
 aws lambda invoke --function-name recetaya-reserva-stock --cli-binary-format raw-in-base64-out \
     --payload file://lambda-reserva-stock/events/sqs-receta-emitida.json out.json && cat out.json
 # {"batchItemFailures":[]}
-aws logs tail /aws/lambda/recetaya-reserva-stock --since 5m
+aws logs tail /aws/lambda/recetaya-reserva-stock --since 5m   # "Reserva receta=1 sucursal=1 -> RESERVADA" (o YA_EXISTIA si ya estaba)
 ```
+
+> "La Lambda es idempotente: si SQS reintenta el mismo mensaje, la reserva ya existe y no descuenta dos veces."
 
 ## 9. IE14: productor → cola → consumidor de extremo a extremo (6:15 a 6:55)
 
 Postman (AWS), en orden:
 1. `2.6 Consultar stock` → anotar la cantidad, por ejemplo 50.
-2. `3.1 Emitir receta` (5 unidades) → 201. `ms-recetas` publica en SQS.
+2. `3.1 Emitir receta` (5 unidades) → 201. `ms-recetas` publica `RECETA_EMITIDA` en SQS.
 
 Luego, en la terminal:
 
 ```bash
 docker service logs recetaya_ms-recetas --since 2m | grep "EVENTO RECETA_EMITIDA"   # (SSH) messageId
-aws logs tail /aws/lambda/recetaya-reserva-stock --since 2m | grep "Stock reservado"
+aws logs tail /aws/lambda/recetaya-reserva-stock --since 2m | grep "Reserva receta"
 ```
 
-3. `2.6 Consultar stock` → 45.
+3. `2.6 Consultar stock` → **45**. La Lambda reservó el stock al emitir.
+4. `4.1 Dispensar receta` → 201 con `"operacionStock": "RESERVA_CONSUMIDA"`. `4.4 Consultar reserva` → `CONSUMIDA`.
+5. `2.6 Consultar stock` → **sigue en 45**.
+   > "El stock se descuenta una sola vez: al emitir. Al dispensar se consume la reserva. Si la farmacia dispensara antes de que llegue el evento, se descuenta en ese momento (`DESCUENTO_DIRECTO`) y el evento tardío se ignora."
+6. `3.5 Emitir receta a anular` (2 unidades) → el stock baja a 43. `3.6 Anular receta` → `RECETA_ANULADA` → la Lambda libera la reserva → `2.6` vuelve a **45** (log: "Liberación receta=2 -> LIBERADA").
 
 Opcional: SQS → *Send and receive messages* → *Poll* para mostrar las métricas `NumberOfMessagesSent/Received` en la pestaña *Monitoring*.
 
@@ -152,7 +158,7 @@ Opcional: SQS → *Send and receive messages* → *Poll* para mostrar las métri
 ./scripts/scale.sh api-gateway 3 && ./scripts/scale.sh ms-recetas 3   # (SSH)
 ```
 
-Postman (AWS) → **Run collection** completa (registro, login, inventario, receta, dispensación y casos 401/403/404/409). Todo en verde mientras hay varias réplicas. Volver a mostrar el log de la Lambda y la DLQ vacía:
+Postman (AWS) → **Run collection** completa (registro, login, inventario, recetas, anulación, dispensación, reserva y casos 401/403/404/409; cada request tiene su `pm.test`). Todo en verde mientras hay varias réplicas. Volver a mostrar el log de la Lambda y la DLQ vacía:
 
 ```bash
 aws sqs get-queue-attributes --queue-url "$(aws cloudformation describe-stacks --stack-name recetaya \
@@ -180,6 +186,6 @@ Después de grabar: `./infra/destroy.sh` (o *End Lab*) para no consumir crédito
 | IE11 | cola SQS + DLQ en consola | 4:20 |
 | IE12 | API Gateway, 401 vs 403 directo | 4:55 |
 | IE13 | código Lambda + invoke + logs | 5:35 |
-| IE14 | receta → SQS → Lambda → stock | 6:15 |
+| IE14 | receta → SQS → Lambda → reserva → dispensar sin doble descuento → anular libera | 6:15 |
 | IE15 | colección completa con réplicas | 6:55 |
 | IE16/17 | estructura intro-desarrollo-cierre, audio limpio | todo |

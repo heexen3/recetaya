@@ -10,14 +10,32 @@ El diseño prioriza **disponibilidad, escalabilidad y mantenibilidad**: la emisi
 |---|---|---|---|
 | `api-gateway` | Punto único de entrada, enrutamiento inverso y validación de JWT | 8080 | N/A |
 | `ms-auth` | Usuarios, roles (Médico, Farmacéutico) y emisión de JWT | 8081 | `db-auth` (5431) |
-| `ms-recetas` | Emisión, consulta y estados de recetas; publica el evento "receta emitida" | 8082 | `db-recetas` (5432) |
-| `ms-inventario` | Catálogo de medicamentos, sucursales y stock por sucursal | 8083 | `db-inventario` (5433) |
-| `ms-dispensacion` | Registro de entregas; descuenta stock y marca la receta como dispensada | 8084 | `db-dispensacion` (5434) |
+| `ms-recetas` | Emisión, consulta y estados de recetas; publica los eventos "receta emitida" y "receta anulada" | 8082 | `db-recetas` (5432) |
+| `ms-inventario` | Catálogo de medicamentos, sucursales, stock por sucursal y reservas de stock por receta | 8083 | `db-inventario` (5433) |
+| `ms-dispensacion` | Registro de entregas; consume la reserva de stock y marca la receta como dispensada | 8084 | `db-dispensacion` (5434) |
 
 Principios:
 - Una base de datos por microservicio (sin esquemas compartidos).
 - **API Gateway con JWT**: Todo el tráfico externo ingresa por el puerto `8080`. El Gateway valida el token JWT emitido por `ms-auth`, rechaza peticiones no autorizadas (`401`) e inyecta las cabeceras `X-Auth-User` y `X-Auth-Role` hacia los servicios internos.
 - Procesos síncronos: login, consultas y dispensación. Proceso asíncrono: reserva de stock tras emitir una receta. `ms-recetas` publica `RECETA_EMITIDA` en **Amazon SQS** y la función **AWS Lambda** `lambda-reserva-stock` reserva el stock en `ms-inventario`.
+
+### Reserva de stock: se descuenta una sola vez
+
+`ms-inventario` guarda una **reserva por receta** (`/api/reservas`) con estado `RESERVADA`, `CONSUMIDA` o `LIBERADA`. Cada operación es idempotente por receta y transaccional (todos los medicamentos o ninguno), así que un reintento de SQS no descuenta dos veces.
+
+| Momento | Quién | Efecto en el stock | Reserva |
+|---|---|---|---|
+| Emitir receta | Lambda (evento `RECETA_EMITIDA`) | Descuenta lo recetado | `RESERVADA` |
+| Dispensar | `ms-dispensacion` → `POST /api/reservas/receta/{id}/consumir` | **No vuelve a descontar**. Solo ajusta la diferencia si se entrega otra cantidad, o mueve el stock si se entrega en otra sucursal | `CONSUMIDA` (`operacionStock: RESERVA_CONSUMIDA`) |
+| Dispensar sin reserva previa (la Lambda aún no procesó el evento o no hay cola) | `ms-dispensacion` | Descuenta en ese momento. El evento que llegue después se ignora | `CONSUMIDA` (`operacionStock: DESCUENTO_DIRECTO`) |
+| Anular receta | Lambda (evento `RECETA_ANULADA`) | Devuelve lo reservado | `LIBERADA`. Si se anula antes de que llegue la reserva, queda `LIBERADA` y un `RECETA_EMITIDA` tardío no reserva |
+| Anular o liberar una receta ya dispensada | — | Nada | `409 Conflict` |
+
+En local (`docker compose up`) el publicador por defecto solo escribe el evento en el log, así que la dispensación hace `DESCUENTO_DIRECTO`. Con `docker-compose.sqs-local.yml` (ElasticMQ) y la Lambda, o en AWS, la reserva la hace la Lambda.
+
+Limitaciones conocidas:
+- La receta no indica sucursal, así que la Lambda reserva en `SUCURSAL_ID_DEFAULT` (1).
+- Si falla marcar la receta como dispensada después de consumir la reserva, no hay compensación automática.
 - En la nube, **AWS API Gateway (HTTP API)** es la entrada pública HTTPS (throttling, CORS, logs) delante del gateway Spring desplegado en un clúster **Docker Swarm** sobre EC2.
 
 ## Stack
@@ -117,6 +135,7 @@ Todas las rutas requieren la cabecera `Authorization: Bearer <token>`, excepto l
 | `ms-inventario`| `/api/medicamentos/**` | GET, POST, PUT, DELETE | Sí (JWT) |
 | `ms-inventario`| `/api/sucursales/**` | GET, POST, PUT, DELETE | Sí (JWT) |
 | `ms-inventario`| `/api/stock/**` | GET, PUT | Sí (JWT) |
+| `ms-inventario`| `/api/reservas/**` | GET, POST | Sí (JWT) |
 | `ms-dispensacion` | `/api/dispensaciones/**` | GET, POST | Sí (JWT) |
 
 Errores devueltos: `401` falta o token inválido, `403` rol sin permiso, `404` recurso inexistente, `409` conflicto de estado o stock insuficiente, `400` validación; formato `{"error": "..."}`.
@@ -220,7 +239,7 @@ Todo está pensado para **AWS Academy Learner Lab**: usa `LabRole`, `LabInstance
 3. `provision`: `infra/provision.sh`, que sube el jar de la Lambda a S3 y ejecuta `aws cloudformation deploy` (SQS, DLQ, Lambda, API Gateway, EC2 y security group).
 4. `deploy-lambda`: `aws lambda update-function-code` + `publish-version`.
 5. `deploy-swarm`: por SSH al manager, crea `.env`, hace `docker login` y ejecuta `scripts/deploy-stack.sh` con `TAG=<sha>`; espera a que converjan las réplicas.
-6. `smoke-test`: comprueba `401` sin token, `403` al entrar directo a EC2 y el flujo **receta → SQS → Lambda → stock descontado**.
+6. `smoke-test`: comprueba `401` sin token, `403` al entrar directo a EC2 y el flujo **receta → SQS → Lambda → stock reservado → dispensación sin segundo descuento → anulación que libera la reserva**.
 
 **Secrets de GitHub** (*Settings → Secrets and variables → Actions*):
 
@@ -269,19 +288,29 @@ El proyecto incluye la colección oficial en el archivo [`postman_collection.jso
    - `3.1 Emitir Receta Médica`: Emite una receta para el paciente con `5` unidades de Paracetamol. Queda en estado `EMITIDA` (Retorna `201 Created`).
    - `3.3 Obtener Receta por ID`: Comprueba que la receta fue registrada con sus detalles (Retorna `200 OK`).
    - `3.4 Buscar Recetas por RUT Paciente`: Filtra por el RUT del paciente (Retorna `200 OK`).
+   - `3.5 Emitir Receta a Anular`: Emite una segunda receta y guarda su id en `{{recetaAnularId}}` (Retorna `201 Created`).
+   - `3.6 Anular Receta`: Solo `MEDICO`. Queda `ANULADA` y se publica `RECETA_ANULADA`, que libera la reserva (Retorna `200 OK`).
 
 4. **4. Dispensación (`ms-dispensacion`)**:
    - `4.1 Dispensar Receta (Flujo Integrado)`: Registra la entrega en farmacia. El microservicio orquesta automáticamente:
-     - Descuenta `5` unidades de stock en `ms-inventario`.
+     - Consume la reserva de stock de la receta en `ms-inventario`. Si la Lambda ya reservó, **no vuelve a descontar** (`operacionStock: RESERVA_CONSUMIDA`). Si no hay reserva (compose local sin cola), descuenta las `5` unidades en ese momento (`DESCUENTO_DIRECTO`).
      - Actualiza el estado de la receta a `DISPENSADA` en `ms-recetas`.
      - Guarda el registro histórico de la dispensación (Retorna `201 Created`).
-   - *Verificación*: Vuelve a ejecutar `2.6` (el stock habrá bajado a `45`) y `3.3` (el estado de la receta ahora es `DISPENSADA`).
+   - `4.4 Consultar Reserva de Stock de la Receta 1`: la reserva queda `CONSUMIDA` (Retorna `200 OK`).
+   - *Verificación*: Vuelve a ejecutar `2.6` (el stock queda en `45`: se descontó **una sola vez**, al emitir con la Lambda o al dispensar sin cola) y `3.3` (el estado de la receta ahora es `DISPENSADA`).
 
 5. **5. Pruebas de Seguridad y Validaciones (Casos de Borde / Rúbrica)**:
    - `5.1 Petición Sin Token`: Verifica que el Gateway rechaza accesos sin JWT con `401 Unauthorized`.
    - `5.2 Dispensar Receta Ya Dispensada`: Intenta dispensar nuevamente la misma receta y verifica la respuesta de conflicto `409 Conflict`.
    - `5.3 Consultar Receta Inexistente`: Consulta un ID inválido y verifica la respuesta `404 Not Found`.
    - `5.4 Médico intenta dispensar`: Con el token del médico, verifica la respuesta `403 Forbidden` (solo `FARMACEUTICO` dispensa).
+   - `5.5 Dispensar Receta Anulada`: verifica `409 Conflict` sin tocar el stock.
+
+Cada request incluye un `pm.test` con el status esperado. Para correr la colección completa desde la terminal sobre una base limpia:
+
+```bash
+npx newman run postman_collection.json
+```
 
 ### 4. Ejecución en lote (Collection Runner)
 Para demostraciones o grabación del video de entrega:
