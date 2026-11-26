@@ -1,0 +1,376 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  RecetaYa (EP3) - Infraestructura en AWS Academy Learner Lab: cola SQS + DLQ, Lambda consumidora
+  (reserva asincrona de stock), HTTP API de API Gateway delante del gateway Spring, security group
+  y 2 instancias EC2 (manager + worker) para Docker Swarm. No crea roles IAM: usa LabRole /
+  LabInstanceProfile existentes.
+
+# ---------------------------------------------------------------------------
+Parameters:
+  ProjectName:
+    Type: String
+    Default: recetaya
+    AllowedPattern: "[a-z][a-z0-9-]{2,20}"
+    Description: Prefijo para nombrar los recursos
+
+  LabRoleArn:
+    Type: String
+    AllowedPattern: "arn:aws:iam::[0-9]{12}:role/.+"
+    Description: ARN del rol existente LabRole (arn:aws:iam::<ACCOUNT_ID>:role/LabRole)
+
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+    Description: Instance profile existente para las EC2 (en Learner Lab, LabInstanceProfile)
+
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: Par de claves para SSH (en Learner Lab, vockey -> labsuser.pem)
+
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large, t2.medium, t2.large]
+    Description: Tipo de instancia de los nodos Swarm (4 PostgreSQL + 9 JVM requieren >= t3.medium)
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI Amazon Linux 2023 (resuelta desde SSM)
+
+  SshCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR permitido para SSH (los runners de GitHub tienen IPs dinamicas)
+
+  ArtifactBucket:
+    Type: String
+    Description: Bucket S3 con el jar de la Lambda (lo crea infra/provision.sh)
+
+  LambdaS3Key:
+    Type: String
+    Description: Clave S3 del jar (cambiarla en cada version para que CloudFormation actualice el codigo)
+
+  LambdaServiceUser:
+    Type: String
+    Default: svc.lambda
+    Description: Usuario de servicio con el que la Lambda inicia sesion en ms-auth
+
+  LambdaServicePassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Password del usuario de servicio de la Lambda
+
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Secreto que API Gateway envia en X-Origin-Verify (igual a ORIGIN_VERIFY_SECRET del stack Swarm)
+
+  SucursalIdDefault:
+    Type: Number
+    Default: 1
+    Description: Sucursal usada por la Lambda si el evento no trae sucursalId
+
+  ApiThrottlingRateLimit:
+    Type: Number
+    Default: 50
+    Description: Peticiones/segundo permitidas por API Gateway (estado estable)
+
+  ApiThrottlingBurstLimit:
+    Type: Number
+    Default: 100
+    Description: Rafaga maxima de peticiones en API Gateway
+
+# ---------------------------------------------------------------------------
+Resources:
+
+  # ======================= Mensajeria asincrona ===========================
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-receta-emitida-dlq"
+      MessageRetentionPeriod: 1209600          # 14 dias para analizar fallos
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+
+  RecetaEmitidaQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-receta-emitida"
+      VisibilityTimeout: 180                   # >= 6 x timeout de la Lambda (30 s)
+      MessageRetentionPeriod: 345600           # 4 dias
+      ReceiveMessageWaitTimeSeconds: 20        # long polling
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+
+  # ======================= Funcion serverless =============================
+  ReservaStockFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-reserva-stock"
+      Description: Consume RECETA_EMITIDA desde SQS y reserva stock en ms-inventario via API Gateway
+      Runtime: java21
+      Handler: cl.recetaya.lambda.ReservaStockHandler::handleRequest
+      Role: !Ref LabRoleArn
+      MemorySize: 512
+      Timeout: 30
+      Architectures: [x86_64]
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref LambdaS3Key
+      Environment:
+        Variables:
+          API_BASE_URL: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+          LAMBDA_USER: !Ref LambdaServiceUser
+          LAMBDA_PASSWORD: !Ref LambdaServicePassword
+          SUCURSAL_ID_DEFAULT: !Ref SucursalIdDefault
+          JAVA_TOOL_OPTIONS: "-XX:+TieredCompilation -XX:TieredStopAtLevel=1"
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+
+  ReservaStockLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-reserva-stock"
+      RetentionInDays: 7
+
+  ReservaStockEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt RecetaEmitidaQueue.Arn
+      FunctionName: !Ref ReservaStockFunction
+      BatchSize: 5
+      MaximumBatchingWindowInSeconds: 2
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      Enabled: true
+
+  # ======================= Red y nodos Docker Swarm =======================
+  SwarmSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-swarm-sg"
+      GroupDescription: Nodos Docker Swarm de RecetaYa
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref SshCidr, Description: SSH (deploy CI/CD)}
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: 0.0.0.0/0, Description: "Gateway Spring (protegido por X-Origin-Verify)"}
+        - {IpProtocol: tcp, FromPort: 8081, ToPort: 8081, CidrIp: !Ref SshCidr, Description: Visualizer Swarm (demo)}
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+
+  # Trafico interno del cluster (solo entre miembros del mismo security group)
+  SwarmIngressManagement:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt SwarmSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 2377
+      ToPort: 2377
+      Description: Swarm cluster management
+  SwarmIngressGossipTcp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt SwarmSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 7946
+      ToPort: 7946
+      Description: Swarm node discovery (tcp)
+  SwarmIngressGossipUdp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt SwarmSecurityGroup.GroupId
+      IpProtocol: udp
+      FromPort: 7946
+      ToPort: 7946
+      Description: Swarm node discovery (udp)
+  SwarmIngressOverlay:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt SwarmSecurityGroup.GroupId
+      IpProtocol: udp
+      FromPort: 4789
+      ToPort: 4789
+      Description: Overlay network (VXLAN)
+  SwarmIngressEsp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt SwarmSecurityGroup.GroupId
+      IpProtocol: "50"
+      Description: Overlay cifrada (IPsec ESP)
+  SwarmIngressAppInternal:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt SwarmSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8084
+      Description: Routing mesh interna
+
+  SwarmLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${ProjectName}-swarm-node"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile:
+          Name: !Ref InstanceProfileName
+        SecurityGroupIds: [!GetAtt SwarmSecurityGroup.GroupId]
+        MetadataOptions:
+          HttpTokens: required                 # IMDSv2
+          HttpPutResponseHopLimit: 2           # permite a los contenedores usar el rol (SQS) via IMDS
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 20, VolumeType: gp3, DeleteOnTermination: true}
+
+  SwarmManager:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref SwarmLaunchTemplate
+        Version: !GetAtt SwarmLaunchTemplate.LatestVersionNumber
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-swarm-manager"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: SwarmRole, Value: manager}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y docker git
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+          TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+          IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
+          docker swarm init --advertise-addr "$IP" || true
+          docker node update --label-add role=db "$(docker info --format '{{.Swarm.NodeID}}')"
+          # Publica el token de union para que el worker se una solo (SSM Parameter Store)
+          aws ssm put-parameter --region ${AWS::Region} --name "/${ProjectName}/swarm/worker-token" \
+              --type SecureString --overwrite --value "$(docker swarm join-token -q worker)" || true
+          mkdir -p /home/ec2-user/recetaya && chown ec2-user:ec2-user /home/ec2-user/recetaya
+
+  SwarmManagerEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref SwarmManager
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+
+  SwarmWorker:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref SwarmLaunchTemplate
+        Version: !GetAtt SwarmLaunchTemplate.LatestVersionNumber
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-swarm-worker-1"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: SwarmRole, Value: worker}
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -euxo pipefail
+            dnf install -y docker
+            systemctl enable --now docker
+            usermod -aG docker ec2-user
+            # Espera el token publicado por el manager y se une al Swarm
+            for i in $(seq 1 60); do
+              WT=$(aws ssm get-parameter --region ${AWS::Region} --name "/${ProjectName}/swarm/worker-token" \
+                   --with-decryption --query Parameter.Value --output text 2>/dev/null || true)
+              if [ -n "$WT" ] && docker swarm join --token "$WT" ${ManagerIp}:2377; then break; fi
+              sleep 10
+            done
+          - ManagerIp: !GetAtt SwarmManager.PrivateIp
+
+  # ======================= API Gateway (HTTP API) =========================
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${ProjectName}-api"
+      Description: Punto de entrada publico de RecetaYa (HTTPS) delante del gateway Spring en Swarm
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type]
+        MaxAge: 3600
+      Tags:
+        Project: !Ref ProjectName
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub "http://${SwarmManagerEip.PublicIp}:8080/api/{proxy}"
+      PayloadFormatVersion: "1.0"
+      TimeoutInMillis: 29000
+      RequestParameters:
+        # Secreto compartido: el gateway Spring rechaza (403) lo que no venga por aqui
+        "overwrite:header.X-Origin-Verify": !Ref OriginVerifySecret
+        # El cliente no puede inyectar identidad
+        "remove:header.X-Auth-Role": "''"
+        "remove:header.X-Auth-User": "''"
+
+  HttpApiRouteApi:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "ANY /api/{proxy+}"
+      Target: !Sub "integrations/${HttpApiIntegration}"
+
+  HttpApiAccessLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${ProjectName}-api"
+      RetentionInDays: 7
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiThrottlingRateLimit
+        ThrottlingBurstLimit: !Ref ApiThrottlingBurstLimit
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogs.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","method":"$context.httpMethod","path":"$context.path","status":"$context.status","latency":"$context.responseLatency","integrationStatus":"$context.integrationStatus"}'
+
+# ---------------------------------------------------------------------------
+Outputs:
+  ApiEndpoint:
+    Description: URL publica (HTTPS) de RecetaYa via API Gateway
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+  QueueUrl:
+    Description: SQS_QUEUE_URL para ms-recetas
+    Value: !Ref RecetaEmitidaQueue
+  QueueArn:
+    Value: !GetAtt RecetaEmitidaQueue.Arn
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+  LambdaFunctionName:
+    Value: !Ref ReservaStockFunction
+  ManagerPublicIp:
+    Description: EC2_HOST (IP elastica del manager Swarm)
+    Value: !GetAtt SwarmManagerEip.PublicIp
+  ManagerPrivateIp:
+    Value: !GetAtt SwarmManager.PrivateIp
+  WorkerPrivateIp:
+    Value: !GetAtt SwarmWorker.PrivateIp
