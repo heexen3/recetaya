@@ -50,7 +50,7 @@ public class StockService {
         return StockResponse.from(stockRepo.save(stock));
     }
 
-    /** Descuenta stock. Lo usará el consumidor del evento de receta y Dispensación. */
+    /** Descuenta stock directamente (operación manual). El flujo de recetas usa ReservaService. */
     @Transactional
     public StockResponse reservar(ReservaRequest req) {
         Stock stock = buscar(req.medicamentoId(), req.sucursalId());

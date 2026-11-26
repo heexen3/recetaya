@@ -48,6 +48,13 @@ spring:
           filters:
             - name: JwtAuth
 
+        - id: ms-inventario-reservas
+          uri: ${INVENTARIO_URL:http://localhost:8083}
+          predicates:
+            - Path=/api/reservas/**
+          filters:
+            - name: JwtAuth
+
         # 4. Microservicio Dispensación
         - id: ms-dispensacion
           uri: ${DISPENSACION_URL:http://localhost:8084}
