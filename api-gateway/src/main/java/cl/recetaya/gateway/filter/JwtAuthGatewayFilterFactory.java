@@ -23,7 +23,14 @@ public class JwtAuthGatewayFilterFactory extends AbstractGatewayFilterFactory<Jw
             ServerHttpRequest request = exchange.getRequest();
 
             if (jwtAuthFilter.esRutaPublica(request)) {
-                return chain.filter(exchange);
+                // Evita que un cliente falsifique la identidad enviando estas cabeceras
+                ServerHttpRequest limpia = request.mutate()
+                        .headers(h -> {
+                            h.remove("X-Auth-User");
+                            h.remove("X-Auth-Role");
+                        })
+                        .build();
+                return chain.filter(exchange.mutate().request(limpia).build());
             }
 
             String token = jwtAuthFilter.extraerToken(request);

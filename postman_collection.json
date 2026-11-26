@@ -15,6 +15,11 @@
 			"key": "jwtToken",
 			"value": "",
 			"type": "string"
+		},
+		{
+			"key": "jwtTokenFarm",
+			"value": "",
+			"type": "string"
 		}
 	],
 	"item": [
@@ -148,6 +153,48 @@
 						}
 					},
 					"response": []
+				},
+				{
+					"name": "1.5 Login Farmacéutico (Guarda jwtTokenFarm)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var jsonData = pm.response.json();",
+									"if (jsonData.token) {",
+									"    pm.collectionVariables.set(\"jwtTokenFarm\", jsonData.token);",
+									"    console.log(\"Token de farmacéutico guardado:\", jsonData.token);",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"username\": \"farm.garcia\",\n  \"password\": \"pass123\"\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/api/auth/login",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"api",
+								"auth",
+								"login"
+							]
+						}
+					}
 				}
 			]
 		},
@@ -507,7 +554,7 @@
 							"bearer": [
 								{
 									"key": "token",
-									"value": "{{jwtToken}}",
+									"value": "{{jwtTokenFarm}}",
 									"type": "string"
 								}
 							]
@@ -532,7 +579,8 @@
 								"api",
 								"dispensaciones"
 							]
-						}
+						},
+						"description": " Requiere rol FARMACEUTICO (token jwtTokenFarm, se obtiene en 1.5)."
 					},
 					"response": []
 				},
@@ -597,7 +645,7 @@
 			]
 		},
 		{
-			"name": "5. Pruebas de Seguridad y Validaciones (401, 404, 409)",
+			"name": "5. Pruebas de Seguridad y Validaciones (401, 403, 404, 409)",
 			"item": [
 				{
 					"name": "5.1 Petición Sin Token (Esperado 401 Unauthorized)",
@@ -625,7 +673,7 @@
 							"bearer": [
 								{
 									"key": "token",
-									"value": "{{jwtToken}}",
+									"value": "{{jwtTokenFarm}}",
 									"type": "string"
 								}
 							]
@@ -650,7 +698,8 @@
 								"api",
 								"dispensaciones"
 							]
-						}
+						},
+						"description": " Requiere rol FARMACEUTICO (token jwtTokenFarm, se obtiene en 1.5)."
 					},
 					"response": []
 				},
@@ -682,6 +731,43 @@
 						}
 					},
 					"response": []
+				},
+				{
+					"name": "5.4 Médico intenta dispensar (Esperado 403 Forbidden)",
+					"request": {
+						"auth": {
+							"type": "bearer",
+							"bearer": [
+								{
+									"key": "token",
+									"value": "{{jwtToken}}",
+									"type": "string"
+								}
+							]
+						},
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"recetaId\": 1,\n  \"sucursalId\": 1,\n  \"farmaceuticoNombre\": \"Farm. Ana García\",\n  \"detalles\": [\n    {\n      \"medicamentoId\": 1,\n      \"medicamentoNombre\": \"Paracetamol 500mg\",\n      \"cantidadDispensada\": 5\n    }\n  ]\n}"
+						},
+						"url": {
+							"raw": "{{baseUrl}}/api/dispensaciones",
+							"host": [
+								"{{baseUrl}}"
+							],
+							"path": [
+								"api",
+								"dispensaciones"
+							]
+						},
+						"description": "Validación de rol: solo FARMACEUTICO puede registrar dispensaciones; con el token del médico se espera 403."
+					}
 				}
 			]
 		}

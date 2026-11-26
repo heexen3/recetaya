@@ -3,6 +3,7 @@ package cl.recetaya.dispensacion.controller;
 import cl.recetaya.dispensacion.dto.DispensacionRequest;
 import cl.recetaya.dispensacion.dto.DispensacionResponse;
 import cl.recetaya.dispensacion.service.DispensacionService;
+import static cl.recetaya.dispensacion.security.RolValidator.*;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -36,7 +37,10 @@ public class DispensacionController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public DispensacionResponse dispensar(@Valid @RequestBody DispensacionRequest req) {
-        return service.dispensar(req);
+    public DispensacionResponse dispensar(@RequestHeader(value = HEADER_ROL, required = false) String rol,
+                                          @RequestHeader(value = HEADER_USUARIO, required = false) String usuario,
+                                          @Valid @RequestBody DispensacionRequest req) {
+        requerir(rol, FARMACEUTICO); // solo un farmacéutico registra entregas
+        return service.dispensar(req, rol, usuario);
     }
 }
