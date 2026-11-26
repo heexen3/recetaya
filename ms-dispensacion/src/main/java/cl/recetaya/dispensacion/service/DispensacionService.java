@@ -60,6 +60,7 @@ public class DispensacionService {
 
     /**
      * Registra una dispensación:
+     * 0. Verifica que la receta esté EMITIDA (GET /api/recetas/{id}).
      * 1. Para cada detalle, descuenta stock en ms-inventario (PUT /api/stock/reservar).
      * 2. Marca la receta como DISPENSADA en ms-recetas (PUT /api/recetas/{id}/dispensar).
      * 3. Persiste el registro de dispensación.
@@ -67,6 +68,10 @@ public class DispensacionService {
     @Transactional
     public DispensacionResponse dispensar(DispensacionRequest req, String rol, String usuario) {
         HttpHeaders headers = cabecerasIdentidad(rol, usuario);
+
+        // 0. Validar la receta ANTES de tocar el stock (evita descontar stock de una receta
+        //    ya dispensada/anulada, que luego sería rechazada con 409 sin compensación)
+        verificarRecetaDispensable(headers, req.recetaId());
         // 1. Descontar stock por cada medicamento
         for (DetalleDispensacionRequest detalle : req.detalles()) {
             descontarStock(headers, req.sucursalId(), detalle.medicamentoId(), detalle.cantidadDispensada());
@@ -90,6 +95,24 @@ public class DispensacionService {
         });
 
         return DispensacionResponse.from(repo.save(dispensacion));
+    }
+
+    /** Consulta la receta en ms-recetas y exige que esté EMITIDA. */
+    @SuppressWarnings("unchecked")
+    private void verificarRecetaDispensable(HttpHeaders headers, Long recetaId) {
+        String url = recetasUrl + "/api/recetas/" + recetaId;
+        Map<String, Object> receta;
+        try {
+            receta = restTemplate.exchange(url, HttpMethod.GET, new HttpEntity<>(headers), Map.class).getBody();
+        } catch (HttpClientErrorException.NotFound ex) {
+            throw new RecursoNoEncontradoException("Receta " + recetaId + " no existe en ms-recetas");
+        } catch (Exception ex) {
+            throw new DispensacionException("Error al comunicarse con ms-recetas: " + ex.getMessage());
+        }
+        Object estado = receta == null ? null : receta.get("estado");
+        if (!"EMITIDA".equals(estado)) {
+            throw new DispensacionException("La receta " + recetaId + " no puede ser dispensada (estado " + estado + ")");
+        }
     }
 
     /** Llamada síncrona a ms-inventario para descontar stock. */
