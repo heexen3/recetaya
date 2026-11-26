@@ -59,6 +59,9 @@ spring:
 app:
   jwt:
     secret: ${JWT_SECRET}
+  # Si tiene valor, solo se aceptan peticiones con la cabecera X-Origin-Verify (la agrega AWS API Gateway)
+  origin-verify:
+    secret: ${ORIGIN_VERIFY_SECRET:}
 
 # Actuator: solo health/info expuestos (HEALTHCHECK de Docker/Swarm)
 management:

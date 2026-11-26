@@ -178,6 +178,8 @@ services:
       RECETAS_URL: http://ms-recetas:8082
       INVENTARIO_URL: http://ms-inventario:8083
       DISPENSACION_URL: http://ms-dispensacion:8084
+      # Con valor: solo acepta trafico que llega por AWS API Gateway (cabecera X-Origin-Verify)
+      ORIGIN_VERIFY_SECRET: ${ORIGIN_VERIFY_SECRET:-}
       JAVA_OPTS: "-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
     ports:
       - target: 8080
