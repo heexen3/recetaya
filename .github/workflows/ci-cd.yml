@@ -9,7 +9,7 @@
 # Pull requests: solo 'test'. Push a master/main o ejecucion manual: pipeline completo.
 #
 # Secrets requeridos (Settings -> Secrets and variables -> Actions):
-#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_REGION
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN   (la region va fija en env, no como secret)
 #       (AWS Academy Learner Lab -> AWS Details -> AWS CLI. VENCEN AL TERMINAR LA SESION (~4 h):
 #        hay que actualizarlos antes de cada push/demo o el job 'provision' falla con ExpiredToken)
 #   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN   (Docker Hub -> Account settings -> Personal access tokens)
@@ -39,6 +39,9 @@ permissions:
 env:
   JAVA_VERSION: "21"
   STACK_NAME: recetaya
+  # Region fija del Learner Lab. NO como secret: GitHub oculta (y descarta) las salidas
+  # de los jobs que contienen el valor de un secret, y la region aparece en URLs y nombres.
+  AWS_REGION: us-east-1
   IMAGE_PREFIX: ${{ secrets.DOCKERHUB_USERNAME }}/recetaya
 
 jobs:
@@ -127,13 +130,13 @@ jobs:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          aws-region: ${{ env.AWS_REGION }}
       - name: Validar plantilla
         run: aws cloudformation validate-template --template-body file://infra/cloudformation.yml > /dev/null
       - name: Provisionar SQS, DLQ, Lambda, API Gateway y EC2 (Swarm)
         id: cfn
         env:
-          AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_REGION: ${{ env.AWS_REGION }}
           STACK_NAME: ${{ env.STACK_NAME }}
           VERSION: ${{ github.sha }}
           LAMBDA_SERVICE_PASSWORD: ${{ secrets.LAMBDA_SERVICE_PASSWORD }}
@@ -151,7 +154,7 @@ jobs:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          aws-region: ${{ env.AWS_REGION }}
       - name: Actualizar codigo y publicar version
         env:
           FN: ${{ needs.provision.outputs.lambda_name }}
@@ -203,7 +206,7 @@ jobs:
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
           ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
           SQS_QUEUE_URL: ${{ needs.provision.outputs.queue_url }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
+          AWS_REGION: ${{ env.AWS_REGION }}
         run: |
           # .env remoto (permisos 600); el script lo convierte en Docker Secrets
           {
