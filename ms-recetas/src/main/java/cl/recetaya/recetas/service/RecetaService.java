@@ -88,13 +88,20 @@ public class RecetaService {
         return RecetaResponse.from(repo.save(r));
     }
 
-    /** Marca la receta como ANULADA. Solo si está EMITIDA. */
+    /** Marca la receta como ANULADA (solo si está EMITIDA) y publica RECETA_ANULADA. */
     @Transactional
     public RecetaResponse anular(Long id) {
         Receta r = buscar(id);
         validarTransicion(r, EstadoReceta.ANULADA);
         r.setEstado(EstadoReceta.ANULADA);
-        return RecetaResponse.from(repo.save(r));
+        Receta guardada = repo.save(r);
+        // Libera la reserva de stock de forma asíncrona; si falla, la anulación igual se mantiene
+        try {
+            publicador.recetaAnulada(guardada);
+        } catch (Exception ex) {
+            log.warn("No se pudo publicar la anulación de la receta {}: {}", guardada.getId(), ex.getMessage());
+        }
+        return RecetaResponse.from(guardada);
     }
 
     private Receta buscar(Long id) {

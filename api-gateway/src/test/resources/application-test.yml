@@ -1,0 +1,3 @@
+app:
+  jwt:
+    secret: clave-de-pruebas-unitarias-con-mas-de-32-caracteres

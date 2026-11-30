@@ -1,0 +1,27 @@
+# Override opcional para depuracion: expone BDs y microservicios en el host.
+#   docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
+services:
+  db-auth:
+    ports: ["5431:5432"]
+  db-recetas:
+    ports: ["5432:5432"]
+  db-inventario:
+    ports: ["5433:5432"]
+  db-dispensacion:
+    ports: ["5434:5432"]
+  ms-auth:
+    ports: ["8081:8081"]
+    environment:
+      JPA_SHOW_SQL: "true"
+  ms-recetas:
+    ports: ["8082:8082"]
+    environment:
+      JPA_SHOW_SQL: "true"
+  ms-inventario:
+    ports: ["8083:8083"]
+    environment:
+      JPA_SHOW_SQL: "true"
+  ms-dispensacion:
+    ports: ["8084:8084"]
+    environment:
+      JPA_SHOW_SQL: "true"

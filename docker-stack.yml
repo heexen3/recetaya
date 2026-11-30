@@ -1,0 +1,226 @@
+# ------------------------------------------------------------------
+# RecetaYa - despliegue distribuido en Docker Swarm (IE7)
+#
+#   ./scripts/deploy-stack.sh          (recomendado: carga .env, crea secrets y despliega)
+#   docker stack deploy -c docker-stack.yml recetaya   (manual, con variables exportadas)
+#
+# Diferencias con docker-compose.yml:
+#  * Las imagenes se descargan del registry (Docker Hub): ${DOCKERHUB_USER}/recetaya-<servicio>:${TAG}
+#  * deploy: replicas, update_config (rolling update con rollback), restart_policy, resources
+#  * BDs fijadas al nodo manager (sus volumenes son locales a ese nodo)
+#  * Red overlay cifrada entre nodos; solo el gateway publica puerto (ingress 8080)
+#  * Claves en Docker Secrets (/run/secrets), no en variables de entorno
+# ------------------------------------------------------------------
+
+x-db: &db
+  image: postgres:16.6-alpine
+  networks: [backend]
+  secrets: [db_user, db_password]
+  healthcheck: &db-health
+    interval: 10s
+    timeout: 5s
+    retries: 10
+  deploy: &db-deploy
+    replicas: 1                     # Postgres con volumen local: una sola replica
+    placement:
+      constraints: [node.role == manager]
+    restart_policy:
+      condition: any
+      delay: 5s
+    resources:
+      limits: {memory: 384M}
+
+x-ms-deploy: &ms-deploy
+  replicas: ${MS_REPLICAS:-2}
+  update_config:
+    parallelism: 1                  # actualiza de a una replica
+    delay: 15s
+    order: start-first              # levanta la nueva antes de bajar la vieja (sin downtime)
+    failure_action: rollback
+    monitor: 60s
+  rollback_config:
+    parallelism: 1
+    order: stop-first
+  restart_policy:
+    condition: on-failure
+    delay: 10s
+    max_attempts: 5
+    window: 120s
+  resources:
+    limits: {cpus: "0.50", memory: 512M}
+    reservations: {memory: 256M}
+
+x-ms-env: &ms-env
+  # DB_USER, DB_PASSWORD y JWT_SECRET llegan como archivos en /run/secrets
+  # (spring.config.import=configtree:/run/secrets/). No definirlos aqui:
+  # una variable de entorno tendria prioridad sobre el secret.
+  JAVA_OPTS: "-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+
+services:
+
+  db-auth:
+    <<: *db
+    environment:
+      POSTGRES_DB: auth
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      - db-auth-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *db-health
+      test: ["CMD-SHELL", "pg_isready -U \"$$(cat /run/secrets/db_user)\" -d auth"]
+
+  db-recetas:
+    <<: *db
+    environment:
+      POSTGRES_DB: recetas
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      - db-recetas-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *db-health
+      test: ["CMD-SHELL", "pg_isready -U \"$$(cat /run/secrets/db_user)\" -d recetas"]
+
+  db-inventario:
+    <<: *db
+    environment:
+      POSTGRES_DB: inventario
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      - db-inventario-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *db-health
+      test: ["CMD-SHELL", "pg_isready -U \"$$(cat /run/secrets/db_user)\" -d inventario"]
+
+  db-dispensacion:
+    <<: *db
+    environment:
+      POSTGRES_DB: dispensacion
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    volumes:
+      - db-dispensacion-data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *db-health
+      test: ["CMD-SHELL", "pg_isready -U \"$$(cat /run/secrets/db_user)\" -d dispensacion"]
+
+  # -- Microservicios (replicados y repartidos entre manager y workers) --
+  ms-auth:
+    image: ${DOCKERHUB_USER:?Define DOCKERHUB_USER}/recetaya-ms-auth:${TAG:-latest}
+    networks: [backend]
+    secrets:
+      - source: db_user
+        target: DB_USER
+      - source: db_password
+        target: DB_PASSWORD
+      - source: jwt_secret
+        target: JWT_SECRET
+    environment:
+      <<: *ms-env
+      DB_URL: jdbc:postgresql://db-auth:5432/auth
+    deploy: *ms-deploy
+
+  ms-recetas:
+    image: ${DOCKERHUB_USER:?Define DOCKERHUB_USER}/recetaya-ms-recetas:${TAG:-latest}
+    networks: [backend]
+    secrets:
+      - source: db_user
+        target: DB_USER
+      - source: db_password
+        target: DB_PASSWORD
+    environment:
+      <<: *ms-env
+      DB_URL: jdbc:postgresql://db-recetas:5432/recetas
+      EVENTOS_PUBLICADOR: ${EVENTOS_PUBLICADOR:-log}
+      SQS_QUEUE_URL: ${SQS_QUEUE_URL:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+    deploy: *ms-deploy
+
+  ms-inventario:
+    image: ${DOCKERHUB_USER:?Define DOCKERHUB_USER}/recetaya-ms-inventario:${TAG:-latest}
+    networks: [backend]
+    secrets:
+      - source: db_user
+        target: DB_USER
+      - source: db_password
+        target: DB_PASSWORD
+    environment:
+      <<: *ms-env
+      DB_URL: jdbc:postgresql://db-inventario:5432/inventario
+    deploy: *ms-deploy
+
+  ms-dispensacion:
+    image: ${DOCKERHUB_USER:?Define DOCKERHUB_USER}/recetaya-ms-dispensacion:${TAG:-latest}
+    networks: [backend]
+    secrets:
+      - source: db_user
+        target: DB_USER
+      - source: db_password
+        target: DB_PASSWORD
+    environment:
+      <<: *ms-env
+      DB_URL: jdbc:postgresql://db-dispensacion:5432/dispensacion
+      INVENTARIO_URL: http://ms-inventario:8083
+      RECETAS_URL: http://ms-recetas:8082
+    deploy: *ms-deploy
+
+  # -- Punto unico de entrada (publicado en el ingress de todos los nodos) --
+  api-gateway:
+    image: ${DOCKERHUB_USER:?Define DOCKERHUB_USER}/recetaya-api-gateway:${TAG:-latest}
+    networks: [backend]
+    secrets:
+      - source: jwt_secret
+        target: JWT_SECRET
+    environment:
+      AUTH_URL: http://ms-auth:8081
+      RECETAS_URL: http://ms-recetas:8082
+      INVENTARIO_URL: http://ms-inventario:8083
+      DISPENSACION_URL: http://ms-dispensacion:8084
+      # Con valor: solo acepta trafico que llega por AWS API Gateway (cabecera X-Origin-Verify)
+      ORIGIN_VERIFY_SECRET: ${ORIGIN_VERIFY_SECRET:-}
+      JAVA_OPTS: "-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+    ports:
+      - target: 8080
+        published: 8080
+        protocol: tcp
+        mode: ingress               # routing mesh: cualquier nodo responde en :8080
+    deploy:
+      <<: *ms-deploy
+      replicas: ${GATEWAY_REPLICAS:-2}
+
+  # -- Visualizador opcional del cluster (puerto 8081, solo para la demo) --
+  visualizer:
+    image: dockersamples/visualizer:latest
+    ports: ["8081:8080"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
+
+networks:
+  backend:
+    driver: overlay
+    attachable: true
+    driver_opts:
+      encrypted: "true"             # cifra el trafico entre nodos (IPsec)
+
+secrets:
+  db_user:
+    external: true
+    name: recetaya_db_user
+  db_password:
+    external: true
+    name: recetaya_db_password
+  jwt_secret:
+    external: true
+    name: recetaya_jwt_secret
+
+volumes:
+  db-auth-data:
+  db-recetas-data:
+  db-inventario-data:
+  db-dispensacion-data:
