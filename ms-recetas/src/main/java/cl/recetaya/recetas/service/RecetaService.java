@@ -73,7 +73,7 @@ public class RecetaService {
         try {
             publicador.recetaEmitida(guardada);
         } catch (Exception ex) {
-            log.warn("No se pudo publicar el evento de receta {}: {}", guardada.getId(), ex.getMessage());
+            log.warn("No se pudo publicar el evento de receta! {}: {}", guardada.getId(), ex.getMessage());
         }
 
         return RecetaResponse.from(guardada);
